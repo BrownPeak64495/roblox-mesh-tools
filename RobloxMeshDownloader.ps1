@@ -5,7 +5,7 @@
 #  IDs straight to it (no copy-paste needed).
 # ==========================================================
 
-$AppVersion = '7.7'
+$AppVersion = '7.8'
 $DefaultUpdateUrl = 'https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main'
 $Port = 47820
 
@@ -96,6 +96,7 @@ function Load-Settings {
         shortcutFor  = ''
         retries      = 3
         delay        = 2000
+        blenderPath  = ''
     }
     if (Test-Path $SettingsFile) {
         try {
@@ -427,6 +428,9 @@ $xaml = @'
               <TextBlock Text="or drag .rbxmx files here - or save them into the Make Local folder (automatic)" Foreground="#6F6F78" FontSize="11"
                          HorizontalAlignment="Center" Margin="0,6,0,10"/>
               <Button x:Name="BtnSync" Style="{StaticResource BtnBase}" Content="Sync meshes to Studio now" Height="36"/>
+              <Button x:Name="BtnBlenderConvert" Style="{StaticResource BtnBase}" Content="Convert FBX / GLB / OBJ to Studio..." Height="36" Margin="0,10,0,0"/>
+              <TextBlock Text="or drag .fbx .glb .gltf .obj .dae .stl .ply .blend files here - Blender converts them in the background (bones, weights, textures), nothing is uploaded" Foreground="#6F6F78" FontSize="11"
+                         TextWrapping="Wrap" HorizontalAlignment="Center" TextAlignment="Center" Margin="0,6,0,0"/>
 
               <Border Height="1" Background="#222228" Margin="0,20"/>
 
@@ -486,7 +490,7 @@ try {
 $names = 'TitleBar','VersionText','LinkDot','LinkText','BtnMin','BtnClose','QueueCount','IdsPlaceholder','IdsBox',
          'BtnStart','BtnPause','BtnStop','RunSummary','LogBox','BtnOpen','BtnClearLog','KeyBox','BtnGetKey',
          'FolderBox','BtnBrowse','TglListen','TglFolders','TglOpen','RetriesBox','DelayBox',
-         'TglInstall','StudioStatus','BtnSync','BtnConvert','TglCenterMesh','UpdateBox','BtnUpdate'
+         'TglInstall','StudioStatus','BtnSync','BtnConvert','TglCenterMesh','UpdateBox','BtnUpdate','BtnBlenderConvert'
 foreach ($n in $names) { Set-Variable -Name $n -Value $window.FindName($n) -Scope Script }
 
 $brushConv = New-Object System.Windows.Media.BrushConverter
@@ -1244,6 +1248,88 @@ function Convert-Rbxmx([string]$path, [string]$outDir = '') {
 
 # ---------------- "Make Local" inbox (automatic conversion) ----------------
 function Get-InboxDir { return (Join-Path $FolderBox.Text.Trim() 'Make Local') }
+# ---------------- 3D files -> Studio through Blender (hidden, in the background) ----------------
+$BlenderExts = @('.fbx', '.glb', '.gltf', '.obj', '.dae', '.stl', '.ply', '.blend')
+$script:blenderJobs = New-Object System.Collections.Generic.List[object]
+
+function Find-Blender {
+    if ($script:blenderPath -and (Test-Path -LiteralPath $script:blenderPath)) { return $script:blenderPath }
+    $found = @()
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+        if (-not $root) { continue }
+        $bf = Join-Path $root 'Blender Foundation'
+        if (Test-Path -LiteralPath $bf) {
+            $found += Get-ChildItem -LiteralPath $bf -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $exe = Join-Path $_.FullName 'blender.exe'
+                if (Test-Path -LiteralPath $exe) { $exe }
+            }
+        }
+    }
+    foreach ($steam in @("${env:ProgramFiles(x86)}\Steam\steamapps\common\Blender\blender.exe", "$env:ProgramFiles\Steam\steamapps\common\Blender\blender.exe")) {
+        if (Test-Path -LiteralPath $steam) { $found += $steam }
+    }
+    if ($found.Count -gt 0) {
+        # the newest version ("Blender 5.1" beats "Blender 4.2")
+        $best = $found | Sort-Object { $v = [regex]::Match((Split-Path (Split-Path $_ -Parent) -Leaf), '[\d.]+').Value; try { [version]($v + '.0') } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+        $script:blenderPath = [string]$best
+        return $script:blenderPath
+    }
+    try {
+        # whatever Windows opens .blend files with
+        $cmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\blendfile\shell\open\command' -ErrorAction Stop).'(default)'
+        $m = [regex]::Match([string]$cmd, '"([^"]+blender[^"]*\.exe)"')
+        if ($m.Success -and (Test-Path -LiteralPath $m.Groups[1].Value)) { $script:blenderPath = $m.Groups[1].Value; return $script:blenderPath }
+    } catch { }
+    $c = Get-Command blender.exe -ErrorAction SilentlyContinue
+    if ($c) { $script:blenderPath = $c.Source; return $script:blenderPath }
+    # ask once
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = "Where is Blender? Pick blender.exe"
+    $dlg.Filter = 'Blender (blender.exe)|blender.exe|Programs (*.exe)|*.exe'
+    if ($dlg.ShowDialog($window)) { $script:blenderPath = $dlg.FileName; Save-Settings; return $script:blenderPath }
+    return $null
+}
+
+function Convert-WithBlender([string]$file) {
+    if (-not ($script:listener -and $script:listener.IsListening)) { Log "Turn on the Studio link first (Blender sends the result through it)."; return }
+    $exe = Find-Blender
+    if (-not $exe) { Log "Converting needs Blender installed (blender.org, free). Couldn't find it."; return }
+    $script_ = Join-Path $PSScriptRoot 'blender_convert.py'
+    if (-not (Test-Path -LiteralPath $script_)) { Log "blender_convert.py is missing - click Check for updates."; return }
+    $out = Join-Path ([IO.Path]::GetTempPath()) ("rmt_convert_{0}.txt" -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $q = { param($x) '"' + ($x -replace '"', '') + '"' }
+    $argsLine = '-b --factory-startup --python {0} -- {1} {2} {3}' -f (& $q $script_), (& $q $file), $Port, (& $q $PSScriptRoot)
+    try {
+        $p = Start-Process -FilePath $exe -ArgumentList $argsLine -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError ($out + '.err')
+        $script:blenderJobs.Add(@{ proc = $p; out = $out; file = [IO.Path]::GetFileName($file); started = (Get-Date) })
+        Log ("Blender: converting {0} in the background..." -f [IO.Path]::GetFileName($file))
+    } catch { Log ("Couldn't start Blender: {0}" -f $_.Exception.Message) }
+}
+
+function Check-BlenderJobs {
+    for ($i = $script:blenderJobs.Count - 1; $i -ge 0; $i--) {
+        $j = $script:blenderJobs[$i]
+        $p = $j.proc
+        if (-not $p.HasExited) {
+            if (((Get-Date) - $j.started).TotalMinutes -gt 10) {
+                try { $p.Kill() } catch { }
+                Log ("Blender took too long on {0} - stopped it." -f $j.file)
+                $script:blenderJobs.RemoveAt($i)
+            }
+            continue
+        }
+        $said = $false
+        if (Test-Path -LiteralPath $j.out) {
+            foreach ($line in (Get-Content -LiteralPath $j.out -ErrorAction SilentlyContinue)) {
+                if ($line -like 'RMT: *') { Log ('Blender: ' + $line.Substring(5)); $said = $true }
+            }
+        }
+        if (-not $said) { Log ("Blender stopped on {0} without converting it (exit code {1})." -f $j.file, $p.ExitCode) }
+        Remove-Item -LiteralPath $j.out, ($j.out + '.err') -Force -ErrorAction SilentlyContinue
+        $script:blenderJobs.RemoveAt($i)
+    }
+}
+
 function Get-LocalOutDir { return (Join-Path $FolderBox.Text.Trim() 'Local Models') }
 
 function Watch-Inbox {
@@ -1407,6 +1493,7 @@ function Save-Settings {
         shortcutFor  = [string]$script:shortcutFor
         retries      = Get-IntSetting $RetriesBox.Text 3 0 10
         delay        = Get-IntSetting $DelayBox.Text 2000 0 60000
+        blenderPath  = [string]$script:blenderPath
     }
     try { $s | ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8 } catch { }
 }
@@ -2189,11 +2276,13 @@ $timer.Add_Tick({
     if ($script:tickCount % 400 -eq 0 -and -not $script:busy) { Sync-Studio -Quiet }
     if ($script:tickCount % 10 -eq 0 -and -not $script:busy) { Watch-Inbox }
     if ($script:toBlenderWait.Count -gt 0 -and -not $script:busy) { Check-ToBlenderWait }
+    if ($script:blenderJobs.Count -gt 0 -and $script:tickCount % 4 -eq 0) { Check-BlenderJobs }
     if ($script:autoStartPending -and -not $script:busy) { Run-Queue }
 })
 
 # ---------------- wire up the window ----------------
 $settings = Load-Settings
+$script:blenderPath = [string]$settings.blenderPath
 $VersionText.Text = "v$AppVersion"
 $KeyBox.Password = Load-ApiKey
 $FolderBox.Text = [string]$settings.folder
@@ -2276,8 +2365,20 @@ $window.Add_PreviewDrop({
     param($s, $e)
     if ($e.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
         $e.Handled = $true
-        foreach ($f in @($e.Data.GetData([System.Windows.DataFormats]::FileDrop))) { [void](Convert-Rbxmx ([string]$f) (Get-LocalOutDir)) }
+        foreach ($f in @($e.Data.GetData([System.Windows.DataFormats]::FileDrop))) {
+            $x = [IO.Path]::GetExtension([string]$f).ToLower()
+            if ($BlenderExts -contains $x) { Convert-WithBlender ([string]$f) }
+            else { [void](Convert-Rbxmx ([string]$f) (Get-LocalOutDir)) }
+        }
     }
+})
+
+$BtnBlenderConvert.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Choose 3D file(s) to convert for Studio'
+    $dlg.Filter = '3D files|*.fbx;*.glb;*.gltf;*.obj;*.dae;*.stl;*.ply;*.blend|All files (*.*)|*.*'
+    $dlg.Multiselect = $true
+    if ($dlg.ShowDialog($window)) { foreach ($f in $dlg.FileNames) { Convert-WithBlender $f } }
 })
 
 $BtnSync.Add_Click({

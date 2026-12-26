@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v7.7
+ROBLOX MESH TOOLS v7.8
 ======================
 
 What's in here
@@ -8,6 +8,7 @@ What's in here
   RobloxMeshDownloader.ps1    The Mesh Downloader app
   MeshCollector.lua           The Studio plugin (the app installs it for you)
   mesh_tools_blender.py       Blender add-on: Send to Studio / receive from Studio
+  blender_convert.py          used by Mesh Downloader to convert FBX / GLB / OBJ through Blender
   version.json                Used by the auto-updater
 
 --------------------------------------------------
@@ -237,6 +238,19 @@ UPDATES ARRIVE BY THEMSELVES:
   - Studio: turn on File > Studio Settings > "Reload plugins on file
     changed" once. Then the new plugin loads by itself; otherwise restart
     Studio when the banner says so.
+
+--------------------------------------------------
+FBX / GLB / OBJ -> STUDIO (no upload, no opening Blender)
+--------------------------------------------------
+  Drag .fbx .glb .gltf .obj .dae .stl .ply or .blend files onto Mesh
+  Downloader (or click "Convert FBX / GLB / OBJ to Studio..."). Blender runs
+  hidden in the background, opens the file and sends every mesh to Studio
+  like Send to Studio does: textures, bones and weights included.
+  - Needs Blender installed. It's found by itself (Program Files, Steam, or
+    what opens .blend files); if not, it asks you for blender.exe once.
+  - Studio must be open with the plugin (Settings > Blender > receive on).
+  - Converting the same file again updates the same parts in Studio.
+  - The log says what was sent, or why not.
 
 --------------------------------------------------
 STUDIO -> BLENDER (and keeping both in sync)
