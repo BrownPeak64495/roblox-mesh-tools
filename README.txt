@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.2
+ROBLOX MESH TOOLS v8.3
 ======================
 
 What's in here
@@ -286,9 +286,11 @@ STUDIO -> BLENDER (and keeping both in sync)
   parts follow the bone of the part they hang on (clothing and accessories
   follow the part they're welded to). Pose the armature and it all moves.
   Plain parts (blocks, balls, cylinders, wedges, the default head) go to
-  Blender as their shapes. Things from far from Studio's centre arrive at
-  Blender's centre (Options > "Centre things from Studio") and go back to the
-  right place.
+  Blender as their shapes. New things from Studio land
+  on the floor in the middle of your 3D view, and everything in one send
+  stays together. Sending back puts them where they were in Studio. Things
+  already in the file stay where they are. (Options > "Put things from
+  Studio where I'm looking".)
   BONES are kept as they are in Studio: position, rotation, parent and
   weights. Bones that are parented but not joined stay that way (a gap, with
   Blender's dashed line to the parent). Every bone is drawn separate,

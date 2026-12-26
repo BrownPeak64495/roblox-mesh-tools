@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 17, 0),
+    "version": (1, 18, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -468,7 +468,7 @@ def pose_transforms(obj, info):
         return None
     ax = np.array(info["ax"])
     s = info["scale"]
-    c = np.array(info["center"])
+    c = np.array(info.get("pose_center") or info["center"])
     A = np.eye(4)
     A[:3, :3] = ax * s
     A[:3, 3] = -c
@@ -920,7 +920,8 @@ def _send_piece(obj, props, depsgraph, key, name, mat_index, look):
             maps.append({"kind": kind, "hash": h, "ext": ext})
             blobs[h] = (b, ext)
 
-    off = _offset(props)
+    off = _stored_offset(obj, props)
+    info["pose_center"] = list(info["center"])
     info["center"] = [float(c) + float(o) for c, o in zip(info["center"], off)]
     meta = {"key": key, "name": name, "center": info["center"], "size": info["size"],
             "maps": maps, "alpha": look["alpha"], "double": look["double"]}
@@ -1442,20 +1443,55 @@ def _rbx_matrix(cf, scale=None):
 
 
 def _offset(props):
-    """Where Studio's (0,0,0) is moved to, so things from far-away places land near Blender's centre."""
+    """Studio position (studs) that sits at Blender's (0,0,0) for the object being handled. Every
+    object from Studio remembers its own, so it goes back to where it was."""
+    cur = _state.get("offset")
+    if cur is not None:
+        return np.array(cur, dtype=np.float64)
     return np.array(props.studio_offset, dtype=np.float64) if props.studio_offset_set else np.zeros(3)
 
 
-def _set_offset(props, at):
-    """First thing from Studio decides the offset (only if nothing has been sent from this file yet)."""
-    if props.studio_offset_set:
-        return
-    props.studio_offset_set = True
-    sent_before = any(o.get("roblox_sent_id") or (o.get(KEY_PROP) and not o.get("roblox_mesh_id")) for o in bpy.data.objects)
-    if props.center_studio and not sent_before and at is not None:
-        props.studio_offset = [round(float(v)) for v in at]
-    else:
-        props.studio_offset = (0.0, 0.0, 0.0)
+def _stored_offset(obj, props):
+    """The offset an object was placed with: its own, its rig's, or the file's (older add-ons)."""
+    for o in (obj, find_armature(obj) if obj is not None and obj.type == "MESH" else None):
+        if o is not None and o.get("roblox_offset") is not None:
+            return [float(v) for v in o["roblox_offset"]]
+    return list(props.studio_offset) if props.studio_offset_set else [0.0, 0.0, 0.0]
+
+
+def _view_spot():
+    """Where the user is looking in the biggest 3D view (what the view turns around), on the floor
+    unless they're looking at something far above or below it. Blender metres."""
+    best = None
+    wm = bpy.context.window_manager
+    for win in (wm.windows if wm else []):
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                r3d = area.spaces.active.region_3d
+                size = area.width * area.height
+                if r3d is not None and (best is None or size > best[0]):
+                    best = (size, r3d)
+    if best is None:
+        return np.zeros(3)
+    spot = np.array(best[1].view_location, dtype=np.float64)
+    if abs(spot[2]) <= best[1].view_distance:
+        spot[2] = 0.0
+    return spot
+
+
+def _new_offset(ev, props, at):
+    """Offset for something new from Studio. One send (batch) shares one, so it stays together."""
+    if not props.center_studio:
+        return [0.0, 0.0, 0.0]
+    batches = _state.setdefault("batches", {})
+    batch = ev.get("batch") or "old plugin %d" % int(time.time() / 5)
+    if batch not in batches:
+        at = ev.get("at") or at
+        spot = _axis_matrix(props) @ _view_spot() * props.studs_per_meter
+        batches[batch] = [round(float(a) - float(b), 3) for a, b in zip(at, spot)]
+        while len(batches) > 20:
+            batches.pop(next(iter(batches)))
+    return batches[batch]
 
 
 def _space_matrices(props):
@@ -1914,12 +1950,18 @@ def build_rig(ev, props):
     rig["roblox_rig_from_studio"] = key
     rig["roblox_rig_key"] = key                 # meshes on it share one skeleton in Studio
     plist = ev.get("parts") or []
+    at = (0, 0, 0)
     if plist:
         lo = min(float(pp["pcf"][1]) - abs(float(pp["size"][1])) / 2 for pp in plist)
         r0 = bones[0]["pos"] if bones else plist[0]["pcf"][0:3]
-        _set_offset(props, (r0[0], lo, r0[2]))   # feet on the ground, at the centre
+        at = (r0[0], lo, r0[2])                  # feet on the ground
     elif bones:
-        _set_offset(props, bones[0]["pos"])
+        at = bones[0]["pos"]
+    if rig.get("roblox_offset") is not None:
+        _state["offset"] = [float(v) for v in rig["roblox_offset"]]      # sent before: stays where it is
+    else:
+        _state["offset"] = _new_offset(ev, props, at)
+        rig["roblox_offset"] = _state["offset"]
     if old is not None:
         rig.matrix_world.identity()             # bones below are placed in world space
     alias = {}                                  # part key -> {name in its mesh: name in the rig}
@@ -2005,6 +2047,13 @@ def build_rig(ev, props):
 
 
 def apply_studio_event(ev, props):
+    try:
+        _apply_studio_event(ev, props)
+    finally:
+        _state["offset"] = None
+
+
+def _apply_studio_event(ev, props):
     """A part sent from Studio: make it (or update the linked object)."""
     if ev.get("type") == "rig":
         build_rig(ev, props)
@@ -2015,12 +2064,19 @@ def apply_studio_event(ev, props):
         mesh_id = "shape:" + str(ev["shape"])
     if not key or not mesh_id:
         return
-    if ev.get("cframe"):
-        cf = ev["cframe"]
-        bottom = float(cf[1]) - float((ev.get("size") or [0, 0, 0])[1]) / 2
-        _set_offset(props, (cf[0], bottom, cf[2]))
-    matrix = _cframe_matrix(ev["cframe"], props) if ev.get("cframe") else None
     obj = _find_linked(key)
+    rig = None
+    if ev.get("rig"):
+        rig = next((o for o in bpy.data.objects if o.type == "ARMATURE" and o.get("roblox_rig_from_studio") == ev["rig"]), None)
+    if rig is not None and rig.get("roblox_offset") is not None and not (obj is not None and obj.get("roblox_sent_id")):
+        _state["offset"] = [float(v) for v in rig["roblox_offset"]]
+    elif obj is not None and (obj.get("roblox_offset") is not None or obj.get("roblox_sent_id") or not ev.get("batch")):
+        _state["offset"] = _stored_offset(obj, props)                    # already here: stays in its spot
+    else:
+        cf = ev.get("cframe") or [0, 0, 0]
+        bottom = float(cf[1]) - float((ev.get("size") or [0, 0, 0])[1]) / 2
+        _state["offset"] = _new_offset(ev, props, (cf[0], bottom, cf[2]))
+    matrix = _cframe_matrix(ev["cframe"], props) if ev.get("cframe") else None
     if obj is not None and mesh_id == str(obj.get("roblox_sent_id") or ""):
         _follow_studio(obj, ev, props)            # Studio shows what this object sent
         _set_colour(obj, ev)
@@ -2034,14 +2090,12 @@ def apply_studio_event(ev, props):
     color = ev.get("color") or [1, 1, 1]
     transparency = float(ev.get("transparency") or 0)
     scale_key = json.dumps([round(float(x), 4) for x in (ev.get("scale") or ev.get("size") or [])])
-    rig = None
-    if ev.get("rig"):
-        rig = next((o for o in bpy.data.objects if o.type == "ARMATURE" and o.get("roblox_rig_from_studio") == ev["rig"]), None)
     same_mesh = (obj is not None and obj.get("roblox_mesh_id") == mesh_id and obj.get("roblox_scale") == scale_key
                  and obj.get("roblox_built") == BUILD_FORMAT and (rig is None or find_armature(obj) == rig)
                  and (not obj.get("roblox_stiff") or obj["roblox_stiff"] == (ev.get("bone") or obj["roblox_stiff"])))
     same_look = obj is not None and obj.get("roblox_look_key") == "%s|%s|%.3f" % (tex_name, look, transparency)
     if same_mesh:
+        obj["roblox_offset"] = _state["offset"]
         # only moved / recoloured: no need to rebuild
         target = _move_target(obj)
         if matrix is not None:
@@ -2088,6 +2142,7 @@ def apply_studio_event(ev, props):
     new[KEY_PROP] = key
     new["roblox_mesh_id"] = mesh_id
     new["roblox_built"] = BUILD_FORMAT
+    new["roblox_offset"] = _state["offset"]
     if not props.live:
         props.live = True                    # so edits here go back to the linked part
     new["roblox_scale"] = scale_key
@@ -2359,20 +2414,6 @@ class RMT_OT_attach(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class RMT_OT_reset_offset(bpy.types.Operator):
-    bl_idname = "roblox_mesh_tools.reset_offset"
-    bl_label = "Pick the centre again"
-    bl_description = ("The next thing from Studio picks a new centre. Objects already linked to Studio "
-                      "would land in the wrong place in Studio when resent - only do this in a fresh file")
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        props = context.scene.roblox_mesh_tools
-        props.studio_offset_set = False
-        props.studio_offset = (0.0, 0.0, 0.0)
-        return {"FINISHED"}
-
-
 class RMT_OT_import(bpy.types.Operator):
     bl_idname = "roblox_mesh_tools.import_mesh"
     bl_label = "Roblox Mesh (.mesh)"
@@ -2434,8 +2475,8 @@ class RMT_Props(bpy.types.PropertyGroup):
         description="How long the mesh has to stop changing before it resends (poses go right away)")
     port: bpy.props.IntProperty(name="Port", default=47820, min=1, max=65535)
     center_studio: bpy.props.BoolProperty(
-        name="Centre things from Studio", default=True,
-        description="Things sent from a place far from Studio's centre arrive at Blender's centre (feet on the ground). Sending back puts them where they were in Studio")
+        name="Put things from Studio where I'm looking", default=True,
+        description="New things land on the floor in the middle of your 3D view. Sending back puts them where they were in Studio. Off: at their Studio position")
     studio_offset: bpy.props.FloatVectorProperty(name="Studio offset", size=3, default=(0.0, 0.0, 0.0),
                                                  description="Studio position (studs) that sits at Blender's centre")
     studio_offset_set: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
@@ -2577,13 +2618,9 @@ class RMT_PT_options(bpy.types.Panel):
         col.separator()
         col.prop(props, "center_studio")
         col.prop(props, "joints_through_parts")
-        if props.studio_offset_set:
-            r = col.row()
-            r.label(text="Studio (%.0f, %.0f, %.0f) is at the centre" % tuple(props.studio_offset))
-            r.operator("roblox_mesh_tools.reset_offset", text="", icon="X")
 
 
-CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_OT_reset_offset, RMT_PT_panel, RMT_PT_options)
+CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_PT_panel, RMT_PT_options)
 
 
 def register():

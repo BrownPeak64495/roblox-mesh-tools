@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "8.2" -- keep in sync with version.json
+local PLUGIN_VERSION = "8.3" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -6855,6 +6855,35 @@ end)
 			link(p)
 		end
 		finish(true)
+		-- everything in this send lands together where Blender is looking: tell it the middle and
+		-- the lowest point (added after lastSent, which only tracks the parts themselves)
+		local lo, hi = nil, nil
+		local function grow(cf, size)
+			local r = { cf:GetComponents() }
+			local ex = math.abs(r[4]) * size.X / 2 + math.abs(r[5]) * size.Y / 2 + math.abs(r[6]) * size.Z / 2
+			local ey = math.abs(r[7]) * size.X / 2 + math.abs(r[8]) * size.Y / 2 + math.abs(r[9]) * size.Z / 2
+			local ez = math.abs(r[10]) * size.X / 2 + math.abs(r[11]) * size.Y / 2 + math.abs(r[12]) * size.Z / 2
+			local a, b = cf.Position - Vector3.new(ex, ey, ez), cf.Position + Vector3.new(ex, ey, ez)
+			lo = lo and Vector3.new(math.min(lo.X, a.X), math.min(lo.Y, a.Y), math.min(lo.Z, a.Z)) or a
+			hi = hi and Vector3.new(math.max(hi.X, b.X), math.max(hi.Y, b.Y), math.max(hi.Z, b.Z)) or b
+		end
+		for _, p in ipairs(parts) do
+			grow(p.CFrame, p.Size)
+		end
+		if not lo then
+			for _, ev in ipairs(list) do
+				for _, b in ipairs(ev.bones or {}) do
+					grow(CFrame.new(b.pos[1], b.pos[2], b.pos[3]), Vector3.zero)
+				end
+			end
+		end
+		if lo then
+			local batch = string.sub(string.lower((string.gsub(HttpService:GenerateGUID(false), "%W", ""))), 1, 12)
+			for _, ev in ipairs(list) do
+				ev.batch = batch
+				ev.at = { (lo.X + hi.X) / 2, lo.Y, (lo.Z + hi.Z) / 2 }
+			end
+		end
 		local d = post(list, false)
 		if not d then
 			warn("[Mesh Tools] Send to Blender: open Mesh Downloader first.")

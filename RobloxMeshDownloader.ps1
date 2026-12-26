@@ -5,7 +5,7 @@
 #  IDs straight to it (no copy-paste needed).
 # ==========================================================
 
-$AppVersion = '8.2'
+$AppVersion = '8.3'
 $DefaultUpdateUrl = 'https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main'
 $Port = 47820
 
@@ -1756,6 +1756,15 @@ $script:tickCount = 0
 # ---------------- Studio -> Blender ----------------
 # A part from Studio, ready once its mesh (and picture) are in the library. $null if still missing.
 function Resolve-ToBlender($p, [bool]$noWait = $false) {
+    $ev = Resolve-ToBlenderPart $p $noWait
+    if ($ev -and [string]$p.batch -match '^[0-9a-f]{6,40}$' -and $p.at) {
+        # one "Send to Blender" click: Blender places all of it together, where it's looking
+        $ev.batch = [string]$p.batch
+        $ev.at = [double[]]@($p.at)
+    }
+    return $ev
+}
+function Resolve-ToBlenderPart($p, [bool]$noWait = $false) {
     if ([string]$p.type -eq 'rig') {
         # skeleton only: nothing to download
         return @{ type = 'rig'; key = [string]$p.key; name = (Clean-Field ([string]$p.name)); bones = @($p.bones); parts = @($p.parts) }
