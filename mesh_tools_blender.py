@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 14, 0),
+    "version": (1, 15, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -294,7 +294,12 @@ def build_mesh(obj, depsgraph, props, normal_map=False, mat_index=None, uv_spec=
             head = aw[:3, :3] @ np.array(b.head_local) + aw[:3, 3]
             p = (ax @ head) * props.studs_per_meter - center
             parent = bone_index[b.parent.name] if b.parent else -1
-            bones.append({"n": b.name, "p": parent, "x": float(p[0]), "y": float(p[1]), "z": float(p[2])})
+            # the bone's own rotation (Blender's Y axis runs head -> tail), so Studio's Bone
+            # UpVector points along the bone like it does in Blender. Bone physics such as
+            # SmartBone need this; without it every Bone faces straight up.
+            rot = _ortho(ax @ aw[:3, :3] @ np.array(b.matrix_local, dtype=np.float64)[:3, :3])
+            bones.append({"n": b.name, "p": parent, "x": float(p[0]), "y": float(p[1]), "z": float(p[2]),
+                          "r": [round(float(v), 6) for v in rot.reshape(9)]})
         data, _, _ = _write_v7(verts, faces, bones)
         info["arm"] = arm.name
         info["bones"] = bones
@@ -424,8 +429,9 @@ def _write_v7(verts, faces, bones):
         if bi in bone_verts:
             here = np.array([b["x"], b["y"], b["z"]])
             cull = float(np.linalg.norm(V[bone_verts[bi], 0:3] - here, axis=1).max()) + diag
+        r = b.get("r") or (1, 0, 0, 0, 1, 0, 0, 0, 1)   # rows r00..r22, like CFrame.new's numbers
         bone_bytes += struct.pack("<IHHf9f3f", off, par, par, cull,
-                                  1, 0, 0, 0, 1, 0, 0, 0, 1, b["x"], b["y"], b["z"])
+                                  *r, b["x"], b["y"], b["z"])
     sub_bytes = b""
     for fb, fl, vb, vl, blist in subsets:
         ids = list(blist) + [0xFFFF] * (MAX_SUBSET_BONES - len(blist))
@@ -463,6 +469,8 @@ def pose_transforms(obj, info):
     aw = np.array(arm.matrix_world, dtype=np.float64)
     awi = np.linalg.inv(aw)
     bpos = {b["n"]: np.array([b["x"], b["y"], b["z"]]) for b in info["bones"]}
+    brot = {b["n"]: np.array(b.get("r") or (1, 0, 0, 0, 1, 0, 0, 0, 1), dtype=np.float64).reshape(3, 3)
+            for b in info["bones"]}
     parent = {b["n"]: (info["bones"][b["p"]]["n"] if b["p"] >= 0 else None) for b in info["bones"]}
     M = {}
     out = {}
@@ -478,6 +486,7 @@ def pose_transforms(obj, info):
         par = parent.get(name)
         mp = M.get(par, np.eye(4)) if par else np.eye(4)
         B = np.eye(4)
+        B[:3, :3] = brot[name]
         B[:3, 3] = bpos[name]
         t = np.linalg.inv(B) @ np.linalg.inv(mp) @ mr @ B
         r = _ortho(t[:3, :3])

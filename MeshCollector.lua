@@ -6081,21 +6081,32 @@ end)
 		if type(bones) ~= "table" or #bones == 0 then
 			return
 		end
-		local made, pos, byName = {}, {}, {}
+		local made, world, byName = {}, {}, {}
 		for i, b in ipairs(bones) do
 			local bone = Instance.new("Bone")
 			bone.Name = tostring(b.n)
 			bone:SetAttribute("BlenderBone", true)
-			local here = Vector3.new(tonumber(b.x) or 0, tonumber(b.y) or 0, tonumber(b.z) or 0)
+			local x, y, z = tonumber(b.x) or 0, tonumber(b.y) or 0, tonumber(b.z) or 0
+			-- the bone's rotation from Blender (rows r00..r22), so its UpVector runs along the
+			-- bone like in Blender; older add-ons send none, which keeps the old upright Bones
+			local cf = CFrame.new(x, y, z)
+			local r = b.r
+			if type(r) == "table" and #r == 9 then
+				local n = {}
+				for k = 1, 9 do
+					n[k] = tonumber(r[k]) or 0
+				end
+				cf = CFrame.new(x, y, z, table.unpack(n))
+			end
 			local pi = (tonumber(b.p) or -1) + 1
 			if pi >= 1 and made[pi] then
-				bone.CFrame = CFrame.new(here - pos[pi])
+				bone.CFrame = world[pi]:ToObjectSpace(cf)
 				bone.Parent = made[pi]
 			else
-				bone.CFrame = CFrame.new(here)
+				bone.CFrame = cf
 				bone.Parent = p
 			end
-			made[i], pos[i] = bone, here
+			made[i], world[i] = bone, cf
 			byName[bone.Name] = bone
 		end
 		boneCache[p] = byName
