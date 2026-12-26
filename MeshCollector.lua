@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "8.0" -- keep in sync with version.json
+local PLUGIN_VERSION = "8.1" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -6140,7 +6140,60 @@ end)
 		end
 		return nil
 	end
+	-- A part that came from Studio already has its Bones: move those to match Blender instead of
+	-- building a second skeleton, so attributes, attachments and scripts on them survive.
+	-- Joints (Motor6D) and bones that only exist inside the mesh don't become Bones.
+	local function syncStudioBones(p, ev)
+		local scope, m = p, p:FindFirstAncestorWhichIsA("Model")
+		local key = p:GetAttribute("BlenderRigKey")
+		while key and m do
+			if m:GetAttribute("BlenderRigKey") == key then
+				scope = m
+				break
+			end
+			m = m:FindFirstAncestorWhichIsA("Model")
+		end
+		local have = {}
+		for _, d in ipairs(scope:GetDescendants()) do
+			if d:IsA("Bone") and (not have[d.Name] or d:IsDescendantOf(p)) then
+				have[d.Name] = d
+			end
+		end
+		local made, byName = {}, {}
+		for i, b in ipairs(ev.bones) do
+			if b.k ~= "joint" and b.k ~= "mesh" then
+				local r = type(b.r) == "table" and #b.r == 9 and b.r or { 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+				local want = p.CFrame * CFrame.new(b.x, b.y, b.z, table.unpack(r))
+				local name = tostring(b.n)
+				local bone = have[name]
+				if not bone and b.o and have[b.o] and have[b.o]:IsDescendantOf(p) then
+					bone = have[b.o]
+					bone.Name = name -- two different bones shared this name: the mesh now tells them apart
+				end
+				if not bone then
+					bone = Instance.new("Bone")
+					bone.Name = name
+					bone:SetAttribute("BlenderBone", true)
+					bone.Parent = made[(tonumber(b.p) or -1) + 1] or p
+				end
+				local now = bone.WorldCFrame
+				if (now.Position - want.Position).Magnitude > 0.005 or now.UpVector:Dot(want.UpVector) < 0.99999
+					or now.LookVector:Dot(want.LookVector) < 0.99999 then
+					bone.WorldCFrame = want
+				end
+				made[i] = bone
+				byName[name] = bone
+			end
+		end
+		boneCache[p] = byName
+	end
 	local function rigBones(p, ev)
+		if p:GetAttribute("BlenderLinked") then
+			if type(ev.bones) == "table" then
+				syncStudioBones(p, ev)
+			end
+			return
+		end
 		local rig = ev.rig
 		if not (S.blenderShareBones and type(rig) == "string" and type(ev.bones) == "table") then
 			p:SetAttribute("BlenderRig", nil)
@@ -6504,26 +6557,55 @@ end)
 
 	-- The skeleton of a rig (Motor6D joints + Bones). Sent along with its parts, so in Blender
 	-- every part is attached to one armature and moves with its bones.
+	local function blenderKeyOf(p)
+		local key = p:GetAttribute("BlenderKey")
+		if type(key) ~= "string" or not string.match(key, "^%x+$") or #key < 6 then
+			key = string.lower((string.gsub(HttpService:GenerateGUID(false), "%W", "")))
+			p:SetAttribute("BlenderKey", key)
+		end
+		return key
+	end
+
 	local function rigOf(model)
-		-- Motor6D joints become bones. Parts glued on with welds (clothing layers, accessories,
-		-- parts in models inside the rig) follow the bone of the part they're glued to.
-		local bones, partBone, names, partList = {}, {}, {}, {}
-		local function add(name, pos, parent, part)
-			local rec = { n = name, p = parent or -1, pos = { pos.X, pos.Y, pos.Z } }
+		-- Joints (Motor6D / AnimationConstraint) become bones. Parts glued on with welds (clothing
+		-- layers, accessories, parts in models inside the rig) follow the bone of the part they're
+		-- glued to. Every bone goes over with its full CFrame: position AND rotation.
+		local bones, partBone, used, partList = {}, {}, {}, {}
+		local function add(name, cf, parent, part)
+			local n, k = name, 2
+			while used[n] do -- names must be unique in Blender (and weights are found by name)
+				n = name .. "_" .. k
+				k = k + 1
+			end
+			used[n] = true
+			local c = { cf:GetComponents() }
+			local rec = { n = n, p = parent or -1, pos = { c[1], c[2], c[3] }, r = { table.unpack(c, 4, 12) } }
 			if part then
 				rec.part = part.Name
 				rec.pcf = { part.CFrame:GetComponents() }
 				rec.size = { part.Size.X, part.Size.Y, part.Size.Z }
 			end
 			table.insert(bones, rec)
-			names[name] = #bones - 1
 			return #bones - 1
 		end
 		local motors, welds, parts = {}, {}, {}
 		for _, d in ipairs(model:GetDescendants()) do
 			if d:IsA("Motor6D") then
 				if d.Part0 and d.Part1 then
-					table.insert(motors, d)
+					table.insert(motors, { a = d.Part0, b = d.Part1, ca = d.C0, cb = d.C1 })
+				end
+			elseif d:IsA("AnimationConstraint") then
+				-- the newer kind of character joint: two Attachments instead of C0 / C1
+				local a0, a1 = d.Attachment0, d.Attachment1
+				local p0 = a0 and a0:FindFirstAncestorWhichIsA("BasePart")
+				local p1 = a1 and a1:FindFirstAncestorWhichIsA("BasePart")
+				if p0 and p1 and p0 ~= p1 then
+					table.insert(motors, {
+						a = p0,
+						b = p1,
+						ca = p0.CFrame:ToObjectSpace(a0.WorldCFrame),
+						cb = p1.CFrame:ToObjectSpace(a1.WorldCFrame),
+					})
 				end
 			elseif d:IsA("JointInstance") or d:IsA("WeldConstraint") then
 				local ok0, a = pcall(function()
@@ -6541,14 +6623,14 @@ end)
 		end
 		local isChild = {}
 		for _, m in ipairs(motors) do
-			isChild[m.Part1] = true
+			isChild[m.b] = true
 		end
 		local root = (model:IsA("Model") and model.PrimaryPart) or model:FindFirstChild("HumanoidRootPart")
 		if not (root and root:IsA("BasePart")) then
 			root = nil
 			for _, m in ipairs(motors) do
-				if not isChild[m.Part0] then
-					root = m.Part0
+				if not isChild[m.a] then
+					root = m.a
 					break
 				end
 			end
@@ -6557,33 +6639,43 @@ end)
 		if not root then
 			return nil
 		end
-		partBone[root] = add(root.Name, root.Position, -1, root)
-		-- walk the joints out from the root: Motor6D = new bone, weld = same bone
-		repeat
-			local progress = false
+		partBone[root] = add(root.Name, root.CFrame, -1, root)
+		-- walk the joints out from what's placed: joint = new bone, weld = same bone
+		local function walk()
+			repeat
+				local progress = false
+				for _, m in ipairs(motors) do
+					if partBone[m.a] and not partBone[m.b] then
+						partBone[m.b] = add(m.b.Name, m.a.CFrame * m.ca, partBone[m.a], m.b)
+						progress = true
+					elseif partBone[m.b] and not partBone[m.a] then
+						-- joint written the other way round
+						partBone[m.a] = add(m.a.Name, m.b.CFrame * m.cb, partBone[m.b], m.a)
+						progress = true
+					end
+				end
+				for _, w in ipairs(welds) do
+					local a, b = w[1], w[2]
+					if partBone[a] and not partBone[b] then
+						partBone[b] = partBone[a]
+						progress = true
+					elseif partBone[b] and not partBone[a] then
+						partBone[a] = partBone[b]
+						progress = true
+					end
+				end
+			until not progress
+		end
+		walk()
+		-- joints that don't reach the root (a second, separate chain): their own unparented root
+		for pass = 1, 2 do
 			for _, m in ipairs(motors) do
-				if partBone[m.Part0] and not partBone[m.Part1] then
-					local joint = (m.Part0.CFrame * m.C0).Position
-					partBone[m.Part1] = add(m.Part1.Name, joint, partBone[m.Part0], m.Part1)
-					progress = true
-				elseif partBone[m.Part1] and not partBone[m.Part0] and m.Part0 ~= root then
-					-- joint written the other way round
-					local joint = (m.Part1.CFrame * m.C1).Position
-					partBone[m.Part0] = add(m.Part0.Name, joint, partBone[m.Part1], m.Part0)
-					progress = true
+				if not partBone[m.a] and (pass == 2 or not isChild[m.a]) then
+					partBone[m.a] = add(m.a.Name, m.a.CFrame, -1, m.a)
+					walk()
 				end
 			end
-			for _, w in ipairs(welds) do
-				local a, b = w[1], w[2]
-				if partBone[a] and not partBone[b] then
-					partBone[b] = partBone[a]
-					progress = true
-				elseif partBone[b] and not partBone[a] then
-					partBone[a] = partBone[b]
-					progress = true
-				end
-			end
-		until not progress
+		end
 		-- every part, and the bone it follows (loose parts follow the root)
 		for _, pt in ipairs(parts) do
 			table.insert(partList, {
@@ -6593,22 +6685,36 @@ end)
 				size = { pt.Size.X, pt.Size.Y, pt.Size.Z },
 			})
 		end
-		-- Bones (skinned rigs). One named like a joint bone is the same joint: skipped.
-		local boneIndex = {}
+		-- Bones (skinned rigs). Copies of one skeleton in several parts (same name, same spot) are
+		-- one bone; the same name somewhere else is a different bone and gets its own name, with a
+		-- note of what the mesh calls it.
+		local boneIndex, sameName = {}, {}
 		for _, d in ipairs(model:GetDescendants()) do
-			if d:IsA("Bone") and not names[d.Name] then
-				local parent = d.Parent
-				local pi = nil
-				if parent and parent:IsA("Bone") then
-					pi = boneIndex[parent]
+			if d:IsA("Bone") then
+				local host = d:FindFirstAncestorWhichIsA("BasePart")
+				local pi = d.Parent and d.Parent:IsA("Bone") and boneIndex[d.Parent] or nil
+				pi = pi or (host and partBone[host]) or partBone[root]
+				local cf = d.WorldCFrame
+				local list = sameName[d.Name] or {}
+				sameName[d.Name] = list
+				local index = nil
+				for _, o in ipairs(list) do
+					if (o.pos - cf.Position).Magnitude < 0.05 then
+						index = o.i
+						break
+					end
 				end
-				if not pi then
-					local host = d:FindFirstAncestorWhichIsA("BasePart")
-					pi = (host and partBone[host]) or partBone[root]
+				if not index then
+					index = add(d.Name, cf, pi, nil)
+					table.insert(list, { pos = cf.Position, i = index })
 				end
-				boneIndex[d] = add(d.Name, d.WorldPosition, pi, nil)
-			elseif d:IsA("Bone") then
-				boneIndex[d] = names[d.Name]
+				boneIndex[d] = index
+				local rec = bones[index + 1]
+				if rec.n ~= d.Name and host then
+					rec.o = d.Name
+					rec.hosts = rec.hosts or {}
+					table.insert(rec.hosts, blenderKeyOf(host))
+				end
 			end
 		end
 		local boneOfPart = {}
@@ -6657,7 +6763,11 @@ end)
 				if isCharacter(m) then
 					return { m }
 				end
-				if m:FindFirstChildWhichIsA("Motor6D", true) or m:FindFirstChildWhichIsA("Bone", true) then
+				if
+					m:FindFirstChildWhichIsA("Motor6D", true)
+					or m:FindFirstChildWhichIsA("AnimationConstraint", true)
+					or m:FindFirstChildWhichIsA("Bone", true)
+				then
 					best = m
 				end
 				m = m:FindFirstAncestorWhichIsA("Model")
@@ -6695,10 +6805,7 @@ end)
 		end
 		local finish = beginRecording("Send to Blender")
 		for _, p in ipairs(parts) do
-			local key = p:GetAttribute("BlenderKey")
-			if type(key) ~= "string" or not string.match(key, "^%x+$") or #key < 6 then
-				p:SetAttribute("BlenderKey", string.lower((string.gsub(HttpService:GenerateGUID(false), "%W", ""))))
-			end
+			blenderKeyOf(p)
 			p:SetAttribute("BlenderLinked", true)
 			local r = rigOfPart[p]
 			if r then

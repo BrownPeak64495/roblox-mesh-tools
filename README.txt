@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.0
+ROBLOX MESH TOOLS v8.1
 ======================
 
 What's in here
@@ -289,6 +289,13 @@ STUDIO -> BLENDER (and keeping both in sync)
   Blender as their shapes. Things from far from Studio's centre arrive at
   Blender's centre (Options > "Centre things from Studio") and go back to the
   right place.
+  BONES are kept as they are in Studio: position, rotation, parent and
+  weights. Bones that are parented but not joined stay that way (a gap, with
+  Blender's dashed line to the parent). Joints (Motor6D, AnimationConstraint)
+  are drawn through their part to be readable; their real rotation is kept
+  and used when sending back. Two different bones with one name become
+  "Name" and "Name_2". Face bones that only exist inside a dynamic head's
+  mesh are added to the armature. Sent back, your original Bones are reused.
   RIG WITHOUT ITS MESHES (e.g. an .rbxm whose meshes are gone) + the shapes
   from somewhere else (an .obj):
     1. Studio: insert the .rbxm, select the model > toolbar "Send to

@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 15, 0),
+    "version": (1, 16, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -248,6 +248,8 @@ def build_mesh(obj, depsgraph, props, normal_map=False, mat_index=None, uv_spec=
         finally:
             arm.data.pose_position = old
             bpy.context.view_layer.update()
+        if _is_stiff(obj):
+            arm = None                 # it hangs on a Motor6D in Studio: stays a normal, unskinned mesh
     else:
         pos, nrm, tuv, tng, corner_v, weights, mirrored = _read_mesh(obj, depsgraph, props, None, normal_map, mat_index, uv_spec)
 
@@ -297,9 +299,14 @@ def build_mesh(obj, depsgraph, props, normal_map=False, mat_index=None, uv_spec=
             # the bone's own rotation (Blender's Y axis runs head -> tail), so Studio's Bone
             # UpVector points along the bone like it does in Blender. Bone physics such as
             # SmartBone need this; without it every Bone faces straight up.
-            rot = _ortho(ax @ aw[:3, :3] @ np.array(b.matrix_local, dtype=np.float64)[:3, :3])
-            bones.append({"n": b.name, "p": parent, "x": float(p[0]), "y": float(p[1]), "z": float(p[2]),
-                          "r": [round(float(v), 6) for v in rot.reshape(9)]})
+            rot = _ortho(ax @ aw[:3, :3] @ _rest_rotation(b))
+            rec = {"n": b.name, "p": parent, "x": float(p[0]), "y": float(p[1]), "z": float(p[2]),
+                   "r": [round(float(v), 6) for v in rot.reshape(9)]}
+            if b.get("roblox_kind"):
+                rec["k"] = b["roblox_kind"]
+            if b.get("roblox_old_name"):
+                rec["o"] = b["roblox_old_name"]
+            bones.append(rec)
         data, _, _ = _write_v7(verts, faces, bones)
         info["arm"] = arm.name
         info["bones"] = bones
@@ -1492,6 +1499,120 @@ def _cframe_matrix(cf, props):
     return mathutils.Matrix((k @ _rbx_matrix(cf) @ np.linalg.inv(kl)).tolist())
 
 
+def _nearly_identity(r):
+    return np.abs(np.asarray(r) - np.eye(3)).max() < 1e-4
+
+
+def _place_bone(eb, head, rot, kids, default_len, tidy_tail=None):
+    """Head at the Roblox bone's position, pointing the way the Roblox bone points. The tail only
+    touches a child if the bone really aims at it - Roblox bones are often parented without being
+    joined, and drawing them joined would be wrong. use_connect stays off for the same reason.
+
+    tidy_tail: draw it to there instead (joints, whose own rotation is usually just 'up'). The real
+    rotation is then kept in the bone's roblox_rest property and used when sending back."""
+    head = np.asarray(head, dtype=np.float64)
+    rot = _ortho(np.asarray(rot, dtype=np.float64))
+    up = rot[:, 1]
+    length = default_len
+    if kids:
+        d = [(float(np.linalg.norm(k - head)), k) for k in kids]
+        aimed = [n for n, k in d if np.dot((k - head) / n, up) > 0.985]      # within ~10 degrees
+        length = min(aimed) if aimed else min(n for n, _ in d) * 0.4
+    length = max(length, 1e-3)
+    if tidy_tail is not None and np.linalg.norm(tidy_tail - head) > 1e-3:
+        eb.head = head.tolist()
+        eb.tail = np.asarray(tidy_tail).tolist()
+    else:
+        import mathutils
+        eb.head = head.tolist()
+        eb.tail = (head + up * length).tolist()
+        m = mathutils.Matrix(rot.tolist()).to_4x4()
+        m.translation = head.tolist()
+        eb.matrix = m
+        eb.length = length
+    eb.use_connect = False
+    shown = np.array(eb.matrix, dtype=np.float64)[:3, :3]
+    fix = shown.T @ rot
+    if not _nearly_identity(fix):
+        eb["roblox_rest"] = [float(v) for v in fix.reshape(9)]
+
+
+def _rest_rotation(bone):
+    """Armature-space rotation of a bone as Roblox knows it."""
+    r = np.array(bone.matrix_local, dtype=np.float64)[:3, :3]
+    fix = bone.get("roblox_rest")
+    return r @ np.array(list(fix), dtype=np.float64).reshape(3, 3) if fix is not None else r
+
+
+def _is_stiff(obj):
+    """A part from a Studio rig that hangs on one joint (no weights of its own)."""
+    b = obj.get("roblox_stiff")
+    return bool(b) and [g.name for g in obj.vertex_groups] == [b]
+
+
+def _rig_groups(obj, rig, bone, mesh, scale, key, props):
+    """Weights of a skinned mesh on a rig from Studio. Bones that only exist inside the mesh (the
+    face bones of a dynamic head) are added to the armature, so no weights are lost."""
+    ax = _axis_matrix(props)
+    s = props.studs_per_meter
+    alias = json.loads(rig.get("roblox_alias") or "{}").get(key or "", {})
+    names = [alias.get(b["n"], b["n"]) or ("Bone%d" % i) for i, b in enumerate(mesh["bones"])]
+    idx, wts = mesh["skin_idx"], mesh["skin_w"]
+    weighted = {int(b) for b in np.unique(idx[wts > 0])}
+    missing = [i for i in range(len(names)) if i in weighted and names[i] not in rig.data.bones]
+    fallback = bone if (bone and bone in rig.data.bones) else (rig.data.bones[0].name if rig.data.bones else None)
+    if missing:
+        bpy.context.view_layer.update()
+        to_rig = np.array(rig.matrix_world.inverted() @ obj.matrix_world, dtype=np.float64)
+        heads = {i: to_rig[:3, :3] @ (np.array(mesh["bones"][i]["pos"], dtype=np.float64) * scale @ ax / s) + to_rig[:3, 3]
+                 for i in range(len(names))}
+        size = max(obj.dimensions) or 1.0
+        prev = bpy.context.view_layer.objects.active
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        ebs = rig.data.edit_bones
+        for i in sorted(missing, key=lambda i: _depth(mesh["bones"], i)):
+            b = mesh["bones"][i]
+            eb = ebs.new(names[i])
+            kids = [heads[j] for j in missing if mesh["bones"][j]["p"] == i and np.linalg.norm(heads[j] - heads[i]) > 1e-4]
+            r = to_rig[:3, :3] @ ax.T @ np.array(b["rot"], dtype=np.float64).reshape(3, 3)
+            _place_bone(eb, heads[i], r, kids, size * 0.05)
+            j = b["p"]
+            while j >= 0 and names[j] not in ebs:
+                j = mesh["bones"][j]["p"]
+            par = names[j] if j >= 0 else fallback
+            if par and par != eb.name and par in ebs:
+                eb.parent = ebs[par]
+            eb["roblox_kind"] = "mesh"
+            names[i] = eb.name
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.view_layer.objects.active = prev
+    _fill_groups(obj, names, idx, wts)
+    # vertices with no weight at all ride along with the part
+    loose = np.nonzero(wts.sum(axis=1) <= 0)[0]
+    if len(loose) and fallback:
+        g = obj.vertex_groups.get(fallback) or obj.vertex_groups.new(name=fallback)
+        g.add(loose.tolist(), 1.0, "REPLACE")
+
+
+def _depth(bones, i):
+    n = 0
+    while bones[i]["p"] >= 0 and n < 1000:
+        i = bones[i]["p"]
+        n += 1
+    return n
+
+
+def _fill_groups(obj, names, idx, wts):
+    groups = {}
+    for v, k in zip(*np.nonzero(wts > 0)):
+        n = names[int(idx[v, k])]
+        g = groups.get(n)
+        if g is None:
+            g = groups[n] = obj.vertex_groups.get(n) or obj.vertex_groups.new(name=n)
+        g.add([int(v)], float(wts[v, k]), "ADD")
+
+
 def _attach_to_rig(obj, rig, bone, mesh):
     """A part of a rig from Studio: moves with the rig's bones. Skinned meshes keep their weights
     (by bone name); other parts follow the one bone their part hangs on."""
@@ -1502,6 +1623,7 @@ def _attach_to_rig(obj, rig, bone, mesh):
             return
         g = obj.vertex_groups.new(name=b)
         g.add(list(range(len(obj.data.vertices))), 1.0, "REPLACE")
+        obj["roblox_stiff"] = b
     mod = obj.modifiers.new("Armature", "ARMATURE")
     mod.object = rig
     mw = obj.matrix_world.copy()
@@ -1511,7 +1633,7 @@ def _attach_to_rig(obj, rig, bone, mesh):
 
 
 def build_object(name, mesh, props, scale=(1, 1, 1), image=None, look="opaque", color=None, transparency=0.0, matrix=None,
-                 rig=None, bone=None):
+                 rig=None, bone=None, key=None):
     """Makes a Blender object from a read .mesh: with its own armature when the mesh has bones,
     or attached to a rig from Studio (rig=armature object)."""
     ax = _axis_matrix(props)
@@ -1553,15 +1675,7 @@ def build_object(name, mesh, props, scale=(1, 1, 1), image=None, look="opaque", 
 
     if rig is not None:
         if mesh["bones"] and mesh["skin_idx"] is not None:
-            groups = [obj.vertex_groups.new(name=b["n"] or ("Bone%d" % i)) for i, b in enumerate(mesh["bones"])]
-            for v in range(len(pos)):
-                for k in range(4):
-                    w = float(mesh["skin_w"][v, k])
-                    if w > 0:
-                        groups[int(mesh["skin_idx"][v, k])].add([v], w, "ADD")
-            for g in list(obj.vertex_groups):        # bones the rig doesn't have would do nothing
-                if g.name not in rig.data.bones:
-                    obj.vertex_groups.remove(g)
+            _rig_groups(obj, rig, bone, mesh, sc, key, props)
         _attach_to_rig(obj, rig, bone, mesh)
     elif mesh["bones"]:
         arm_data = bpy.data.armatures.new(name + "_Rig")
@@ -1576,29 +1690,17 @@ def build_object(name, mesh, props, scale=(1, 1, 1), image=None, look="opaque", 
         made = []
         for i, b in enumerate(mesh["bones"]):
             eb = arm_data.edit_bones.new(b["n"] or ("Bone%d" % i))
-            eb.head = heads[i].tolist()
-            kids = [j for j, c in enumerate(mesh["bones"]) if c["p"] == i and np.linalg.norm(heads[j] - heads[i]) > 1e-4]
-            if len(kids) == 1:
-                tail = heads[kids[0]]                 # a chain: point at the next joint
-            else:
-                tail = heads[i] + np.array([0, 0, size * 0.05])   # a branch: short, so it doesn't look joined to one child
-            if np.linalg.norm(tail - heads[i]) < 1e-4:
-                tail = heads[i] + np.array([0, 0, size * 0.05])
-            eb.tail = tail.tolist()
+            kids = [heads[j] for j, c in enumerate(mesh["bones"]) if c["p"] == i and np.linalg.norm(heads[j] - heads[i]) > 1e-4]
+            _place_bone(eb, heads[i], ax.T @ np.array(b["rot"], dtype=np.float64).reshape(3, 3), kids, size * 0.05)
             made.append(eb)
         for i, b in enumerate(mesh["bones"]):
             if 0 <= b["p"] < len(made):
                 made[i].parent = made[b["p"]]
+        names = [eb.name for eb in made]           # Blender renames duplicates / long names
         bpy.ops.object.mode_set(mode="OBJECT")
         bpy.context.view_layer.objects.active = prev
-        names = [bn.name for bn in made] if False else [arm_data.bones[i].name for i in range(len(arm_data.bones))]
-        groups = [obj.vertex_groups.new(name=b["n"] or ("Bone%d" % i)) for i, b in enumerate(mesh["bones"])]
         if mesh["skin_idx"] is not None:
-            for v in range(len(pos)):
-                for k in range(4):
-                    w = float(mesh["skin_w"][v, k])
-                    if w > 0:
-                        groups[int(mesh["skin_idx"][v, k])].add([v], w, "ADD")
+            _fill_groups(obj, names, mesh["skin_idx"], mesh["skin_w"])
         mod = obj.modifiers.new("Armature", "ARMATURE")
         mod.object = rig
         obj.parent = rig
@@ -1754,6 +1856,13 @@ def build_rig(ev, props):
         _set_offset(props, (r0[0], lo, r0[2]))   # feet on the ground, at the centre
     elif bones:
         _set_offset(props, bones[0]["pos"])
+    if old is not None:
+        rig.matrix_world.identity()             # bones below are placed in world space
+    alias = {}                                  # part key -> {name in its mesh: name in the rig}
+    for b in bones:
+        for k in (b.get("hosts") or []):
+            alias.setdefault(str(k), {})[str(b.get("o"))] = b["n"]
+    rig["roblox_alias"] = json.dumps(alias)
     heads = [_rbx_point(b["pos"], props) for b in bones]
     parts = []
     for pp in plist:
@@ -1783,23 +1892,23 @@ def build_rig(ev, props):
     for eb in list(arm_data.edit_bones):
         arm_data.edit_bones.remove(eb)
     made = []
+    axr = _axis_matrix(props)
     for i, b in enumerate(bones):
         eb = arm_data.edit_bones.new(b["n"] or ("Bone%d" % i))
         head = heads[i]
-        kids = [j for j, c in enumerate(bones) if c["p"] == i and np.linalg.norm(heads[j] - head) > 1e-4]
+        kids = [heads[j] for j, c in enumerate(bones) if c["p"] == i and np.linalg.norm(heads[j] - head) > 1e-4]
+        rot = axr.T @ np.array(b.get("r") or np.eye(3), dtype=np.float64).reshape(3, 3)
         mine = own.get(b["n"])
+        tidy = None
         if mine is not None and np.linalg.norm(mine["center"] - head) > 1e-3:
-            tail = head + 2 * (mine["center"] - head)      # through its own part: shoulder -> elbow, neck -> top of head
+            tidy = head + 2 * (mine["center"] - head)      # through its own part: shoulder -> elbow, neck -> top of head
         elif mine is not None:
-            tail = head + np.array([0, 0, mine["size"] * 0.5])   # root: joint in the middle of its part
-        elif len(kids) == 1:
-            tail = heads[kids[0]]
-        else:
-            tail = head + np.array([0, 0, 0.3 / max(props.studs_per_meter, 1e-6)])
-        if np.linalg.norm(tail - head) < 1e-4:
-            tail = head + np.array([0, 0, 0.05])
-        eb.head = head.tolist()
-        eb.tail = tail.tolist()
+            tidy = head + np.array([0, 0, mine["size"] * 0.5])   # root: joint in the middle of its part
+        _place_bone(eb, head, rot, kids, 0.3 / max(props.studs_per_meter, 1e-6), tidy)
+        if mine is not None:
+            eb["roblox_kind"] = "joint"
+        if b.get("o"):
+            eb["roblox_old_name"] = str(b["o"])
         made.append(eb)
     for i, b in enumerate(bones):
         if 0 <= b["p"] < len(made) and b["p"] != i:
@@ -1886,7 +1995,7 @@ def apply_studio_event(ev, props):
     rig = None
     if ev.get("rig"):
         rig = next((o for o in bpy.data.objects if o.type == "ARMATURE" and o.get("roblox_rig_from_studio") == ev["rig"]), None)
-    new = build_object(name, mesh, props, scale, img, look, color, transparency, matrix, rig=rig, bone=ev.get("bone"))
+    new = build_object(name, mesh, props, scale, img, look, color, transparency, matrix, rig=rig, bone=ev.get("bone"), key=key)
     if rig is None and new.parent is not None and matrix is not None:
         new.parent.matrix_world = matrix
         new.matrix_world = matrix
