@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v7.8
+ROBLOX MESH TOOLS v7.9
 ======================
 
 What's in here
@@ -238,6 +238,12 @@ UPDATES ARRIVE BY THEMSELVES:
   - Studio: turn on File > Studio Settings > "Reload plugins on file
     changed" once. Then the new plugin loads by itself; otherwise restart
     Studio when the banner says so.
+
+WHERE NEW PARTS FROM BLENDER GO: in front of your Studio camera, standing on
+whatever surface is there (Blender's floor = that surface). Everything sent
+together, and every part of one rig, keeps its place relative to the rest.
+Resends update the part where it is. Off: Settings > Blender > "Put new parts
+from Blender where I'm looking" (then they go to Blender's position).
 
 --------------------------------------------------
 FBX / GLB / OBJ -> STUDIO (no upload, no opening Blender)

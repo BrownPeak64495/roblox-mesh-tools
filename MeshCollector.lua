@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "7.8" -- keep in sync with version.json
+local PLUGIN_VERSION = "7.9" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -67,6 +67,7 @@ local DEFAULTS = {
 	blenderBones = true, -- build Bones and follow poses for meshes sent with an armature
 	blenderSync = true, -- parts sent with "Send to Blender" keep Blender up to date as you change them
 	showObjImport = false, -- "Import .obj" in the Inserter (Blender does all of it and more)
+	blenderAtCamera = true, -- new parts from Blender appear where you're looking, not at 0,0,0
 	blenderShareBones = true, -- meshes on one Blender armature share one set of Bones (one skeleton)
 	-- appearance
 	uiScale = 100, -- percent
@@ -5961,6 +5962,8 @@ local function buildSettingsPage(ctx)
 	add(toggle("Select a part when it arrives", "blenderSelect", nx()))
 	add(toggle("Keep my Studio moves when Blender resends", "blenderKeepMoves", nx()))
 	add(toggle("Build Bones + follow poses (rigged meshes)", "blenderBones", nx()))
+	add(toggle("Put new parts from Blender where I'm looking", "blenderAtCamera", nx()))
+	add(dimText("New parts land in front of the camera, standing on whatever is there (Blender's floor = that surface). Parts sent together keep their places. Off = at Blender's position (around 0,0,0).", nx(), 10))
 	add(toggle("Meshes on one armature share one skeleton", "blenderShareBones", nx()))
 	add(dimText("Separate parts (each with its own texture) bend with the same Bones, so the joints between them stay closed. The Bones go in one part and the parts are grouped in a model named after the armature. Off = every part gets its own copy.", nx(), 10))
 	add(dimText("Off = every resend snaps the part back to where it is in Blender.", nx(), 10))
@@ -6214,12 +6217,53 @@ end)
 	end
 
 	-- Puts the new mesh on a part that's already in the scene
+	-- Where new parts from Blender go: in front of the Studio camera. Everything that arrives
+	-- together (one send, one rig) gets the same shift, so it keeps its shape.
+	local lastShift, lastShiftAt = nil, 0
+	local function shiftOf(p)
+		local o = p:GetAttribute("BlenderOffset")
+		return typeof(o) == "Vector3" and o or Vector3.zero
+	end
+	local function placeShift(ev, center, size)
+		if not S.blenderAtCamera then
+			return Vector3.zero
+		end
+		if type(ev.rig) == "string" then
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if d:IsA("BasePart") and d:GetAttribute("BlenderRig") == ev.rig and typeof(d:GetAttribute("BlenderOffset")) == "Vector3" then
+					return d:GetAttribute("BlenderOffset") -- the rest of this rig is already here
+				end
+			end
+		end
+		if lastShift and os.clock() - lastShiftAt < 3 then
+			lastShiftAt = os.clock()
+			return lastShift -- same send as the part before
+		end
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return Vector3.zero
+		end
+		local look = cam.CFrame
+		local reach = math.max(size.X, size.Y, size.Z)
+		local spot = look.Position + look.LookVector * math.clamp(reach * 1.5 + 6, 8, 250)
+		local shift = spot - center
+		local hit = workspace:Raycast(spot + Vector3.new(0, reach + 2, 0), Vector3.new(0, -(reach + 200), 0))
+		if hit then
+			-- Blender's floor sits on that surface, and nothing ends up under it
+			local bottom = center.Y - size.Y / 2
+			shift = Vector3.new(shift.X, math.max(hit.Position.Y, hit.Position.Y - bottom), shift.Z)
+		end
+		shift = Vector3.new(math.floor(shift.X * 1000 + 0.5) / 1000, math.floor(shift.Y * 1000 + 0.5) / 1000, math.floor(shift.Z * 1000 + 0.5) / 1000)
+		lastShift, lastShiftAt = shift, os.clock()
+		return shift
+	end
+
 	local function updatePart(p, ev, center, size)
 		local fresh, err = createLocalMeshPart(ev.id, p, LOCAL_PART_OPTIONS)
 		if not fresh then
 			return nil, err
 		end
-		local cf = CFrame.new(center)
+		local cf = CFrame.new(center + shiftOf(p))
 		local newSize = fresh.Size
 		local oldCenter = p:GetAttribute("BlenderCenter")
 		local oldSize = p:GetAttribute("BlenderSize")
@@ -6403,7 +6447,7 @@ end)
 			ev.textureId = idFrom(tex)
 		end
 		ev.look = look
-		ev.cframe = { cf:GetComponents() }
+		ev.cframe = { (cf - shiftOf(p)):GetComponents() } -- in Blender's space (minus the camera shift)
 		return ev
 	end
 
@@ -6783,7 +6827,11 @@ end)
 				p.Name = tostring(ev.name)
 				p.Anchored = true
 				p.Material = Enum.Material.SmoothPlastic -- Roblox's Plastic has a faint pattern Blender doesn't
-				p.CFrame = CFrame.new(center)
+				local shift = placeShift(ev, center, size)
+				p.CFrame = CFrame.new(center + shift)
+				if shift ~= Vector3.zero then
+					p:SetAttribute("BlenderOffset", shift)
+				end
 				applyLocalLook(p, ev)
 				stamp(p, ev, center, size)
 				p.Parent = rigParent(ev)
