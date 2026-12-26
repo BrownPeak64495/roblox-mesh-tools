@@ -5,7 +5,7 @@
 #  IDs straight to it (no copy-paste needed).
 # ==========================================================
 
-$AppVersion = '8.4'
+$AppVersion = '8.5'
 $DefaultUpdateUrl = 'https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main'
 $Port = 47820
 
@@ -1756,8 +1756,31 @@ $script:tickCount = 0
 
 # ---------------- Studio -> Blender ----------------
 # A part from Studio, ready once its mesh (and picture) are in the library. $null if still missing.
+# files that come with Studio which Blender may ask for: clothing layouts and stock pictures
+$AssetNames = '^(avatar/compositing/[A-Za-z0-9]+\.mesh|textures/[A-Za-z0-9_-]+\.png)$'
 function Resolve-ToBlender($p, [bool]$noWait = $false) {
+    # clothes and faces: every picture has to be here first (or have failed to download)
+    $pics = @{}
+    if ($p.clothes) { foreach ($k in @('shirt', 'pants', 'graphic')) { if ([string]$p.clothes.$k -match '^\d{5,}$') { $pics[$k] = [string]$p.clothes.$k } } }
+    if ($p.shape -and [string]$p.textureId -match '^\d{5,}$') { $pics['face'] = [string]$p.textureId }
+    $files = @{}
+    if ($pics.Count -gt 0) {
+        $map = Get-TextureMap
+        foreach ($k in @($pics.Keys)) {
+            $f = $map[$pics[$k]]
+            if ($f) { $files[$k] = [string]$f } elseif (-not $noWait) { return $null }
+        }
+    }
     $ev = Resolve-ToBlenderPart $p $noWait
+    if ($ev) {
+        if ($files['face']) { $ev.texture = $files['face']; $ev.look = 'overlay' }
+        if ([string]$p.asset -match $AssetNames) { $ev.asset = [string]$p.asset; $ev.look = 'overlay' }
+        if ([string]$p.area -match '^[a-z_]+$') { $ev.area = [string]$p.area }
+        if ($p.clothes -and ($files['shirt'] -or $files['pants'] -or $files['graphic'])) {
+            $ev.clothes = @{ area = [string]$p.clothes.area; layout = [string]$p.clothes.layout
+                             shirt = [string]$files['shirt']; pants = [string]$files['pants']; graphic = [string]$files['graphic'] }
+        }
+    }
     if ($ev -and $p.preview) { $ev.preview = $true }
     if ($ev -and $p.nobones) { $ev.nobones = $true }
     if ($ev -and [string]$p.batch -match '^[0-9a-f]{6,40}$' -and $p.at) {
@@ -1816,7 +1839,7 @@ function Receive-ToBlender($ctx) {
         if (-not $p -or [string]$p.key -notmatch '^[0-9a-f]{6,40}$') { $bad++; continue }
         $ev = Resolve-ToBlender $p
         if ($ev) { Queue-ToBlender $ev; $ready++; continue }
-        if ([string]$p.meshId -notmatch '^\d{5,}$') { $bad++; continue }
+        if ([string]$p.meshId -notmatch '^\d{5,}$' -and -not $p.shape) { $bad++; continue }
         # not downloaded yet: get it, then pass it on
         for ($i = $script:toBlenderWait.Count - 1; $i -ge 0; $i--) {
             if ($script:toBlenderWait[$i].part.key -eq [string]$p.key) { $script:toBlenderWait.RemoveAt($i) }
@@ -1825,7 +1848,11 @@ function Receive-ToBlender($ctx) {
         $wait++
         $mid = [string]$p.meshId
         $script:failedIds.Remove($mid)
-        if (-not (Test-Path -LiteralPath (Join-Path $LibDir "$mid.mesh"))) { $lines.Add($mid) }
+        if ($mid -and -not (Test-Path -LiteralPath (Join-Path $LibDir "$mid.mesh"))) { $lines.Add($mid) }
+        foreach ($k in @('shirt', 'pants', 'graphic')) {
+            $cid = if ($p.clothes) { [string]$p.clothes.$k } else { '' }
+            if ($cid -match '^\d{5,}$' -and -not (Get-TextureMap)[$cid]) { [void]$script:texQueue.Add($cid) }
+        }
         if ([string]$p.textureId -match '^\d{5,}$' -and -not (Get-TextureMap)[[string]$p.textureId]) { [void]$script:texQueue.Add([string]$p.textureId) }
     }
     if ($lines.Count -gt 0) { Add-ToQueue ([string[]]($lines | Select-Object -Unique)) }
@@ -1992,6 +2019,16 @@ function Handle-Request($ctx) {
             } elseif ($kind -eq 'tex') {
                 $n = [string]$ctx.Request.QueryString['name']
                 if ($n -match '^[A-Za-z0-9_.-]+\.(png|jpg)$') { $full = Join-Path $TexDir $n }
+            }
+            if ($kind -eq 'asset') {
+                $n = [string]$ctx.Request.QueryString['name']
+                if ($n -match $AssetNames) {
+                    if ($script:studioDirs.Count -eq 0) { $script:studioDirs = @(Get-StudioContentDirs) }
+                    foreach ($sd in $script:studioDirs) {
+                        $try = Join-Path $sd ($n -replace '/', '\')
+                        if (Test-Path -LiteralPath $try) { $full = $try; break }
+                    }
+                }
             }
             if (-not $full -or -not (Test-Path -LiteralPath $full)) { Send-Json $ctx @{ ok = $false; error = 'not found' } 404; return }
             Send-Bytes $ctx ([IO.File]::ReadAllBytes($full)) 'application/octet-stream'

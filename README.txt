@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.4
+ROBLOX MESH TOOLS v8.5
 ======================
 
 What's in here
@@ -305,8 +305,11 @@ STUDIO -> BLENDER (and keeping both in sync)
   FROM THE INSERTER: "To Blender" on a mesh, a model or the parts you picked
   sends it straight from the library - nothing is put in the place. Press
   Send to Studio in Blender when you want it there.
-  WHAT GOES ALONG: Settings > Send to Blender (bones, textures, plain parts,
-  accessories).
+  WHAT GOES ALONG: Settings > Send to Blender (bones, textures, clothes and
+  faces, plain parts, accessories).
+  CLOTHES: shirt, pants, T-shirt and face are put on the character's body
+  parts, over the skin colour. The pictures are downloaded first (needs your
+  API key). Classic R6 limbs use the normal shirt-template layout as UVs.
   YOUR ORIGINALS ARE SAFE: Blender only sends back objects you really edited
   or moved (not posed or selected). A changed part keeps its rotation,
   joints and attachments, and a copy of the original goes to ServerStorage >

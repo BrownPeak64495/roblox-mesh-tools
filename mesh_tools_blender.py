@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 19, 0),
+    "version": (1, 20, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -1825,11 +1825,33 @@ def _remove_object(o):
         bpy.data.objects.remove(rig, do_unlink=True)
 
 
-BUILD_FORMAT = 2        # goes up when objects from Studio are built differently: old ones get rebuilt
+BUILD_FORMAT = 3        # goes up when objects from Studio are built differently: old ones get rebuilt
 HEAD_RIM = 0.5
 
 
-def shape_mesh(shape, size):
+# Where each face of a classic body part sits on the 585 x 559 clothing template (pixels), measured
+# from Roblox's own layout: face -> (pixel at the low end, pixel at the high end) across and down.
+# Faces are (axis, side) in Studio space; the character looks along -Z.
+_LAYOUT = {"torso": (233, 124, 363, 429, 167, 76, 9, 205), "left": (310, 60, 376, 442, 508, 357, 291, 487),
+           "right": (219, 60, 21, 87, 153, 357, 291, 487)}
+
+
+def _limb_uv(area, axis, side, sgn):
+    """Template pixel of the corner (sgn = which end of x, y, z) of one face."""
+    kind = "torso" if area == "torso" else ("left" if str(area or "left").startswith("left") else "right")
+    fx, fw, sx_, bx, px_, top, up, down = _LAYOUT[kind]
+    a, b, c = sgn
+    if axis == 1:                                       # top / bottom: above / below the front
+        x = fx + (fw if a < 0 else 0)
+        y = (up + (60 if c < 0 else 0)) if side > 0 else (down + (60 if c > 0 else 0))
+        return x, y
+    y = top + (0 if b > 0 else 124)
+    if axis == 2:
+        return (fx + (fw if a < 0 else 0), y) if side < 0 else (bx + (fw if a > 0 else 0), y)
+    return (sx_ + (60 if c > 0 else 0), y) if side < 0 else (px_ + (60 if c < 0 else 0), y)
+
+
+def shape_mesh(shape, size, area=None):
     """A Roblox plain-part shape as mesh arrays in the part's own space (studs)."""
     sx, sy, sz = [float(v) for v in size]
     pos, nrm, faces = [], [], []
@@ -1924,29 +1946,40 @@ def shape_mesh(shape, size):
             for ax_ in range(3):               # the corner point lying on the face along axis ax_
                 cor[(sgn, ax_)] = [sgn[i] * (ext[i] if i == ax_ else ext[i] - c) for i in range(3)]
 
-        def flat(pts, n):
-            n = (np.array(n, dtype=np.float64) / np.linalg.norm(n)).tolist()
-            if len(pts) == 3:
-                tri(*pts, n)
-            else:
-                quad(*pts, n)
+        # every point is shaded like the face it lies on, so light blends softly over the bevel -
+        # that's how Roblox's own mesh is made
+        uvs = []
+
+        def put(keys):
+            px = [_limb_uv(area, k[1], k[0][k[1]], k[0]) for k in keys]
+            if len({k[1] for k in keys}) > 1:
+                # a bevel takes the edge pixels of one of its faces: the faces are apart on the
+                # template, and running across the gap would show the skin through
+                own = next((k for k in keys if k[1] == 2), None) or next(k for k in keys if k[1] == 0)
+                px = [_limb_uv(area, own[1], k[0][own[1]], k[0]) for k in keys]
+            i0 = len(pos)
+            for k, t in zip(keys, px):
+                n = [0.0, 0.0, 0.0]
+                n[k[1]] = float(k[0][k[1]])
+                pos.append(cor[k])
+                nrm.append(n)
+                uvs.append([t[0] / 585.0, t[1] / 559.0])
+            faces.append([i0, i0 + 1, i0 + 2])
+            if len(keys) == 4:
+                faces.append([i0, i0 + 2, i0 + 3])
 
         def sg(vals):
             return tuple(vals[i] for i in range(3))
         for a in range(3):
             u, w = [i for i in range(3) if i != a]
             for sa in (-1, 1):                 # 6 faces
-                n = [0, 0, 0]
-                n[a] = sa
-                flat([cor[(sg({a: sa, u: q, w: r}), a)] for q, r in ((-1, -1), (1, -1), (1, 1), (-1, 1))], n)
+                put([(sg({a: sa, u: q, w: r}), a) for q, r in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
             for su in (-1, 1):                 # 12 edges (running along axis a)
                 for sw in (-1, 1):
-                    n = [0, 0, 0]
-                    n[u], n[w] = su, sw
-                    flat([cor[(sg({a: -1, u: su, w: sw}), u)], cor[(sg({a: 1, u: su, w: sw}), u)],
-                          cor[(sg({a: 1, u: su, w: sw}), w)], cor[(sg({a: -1, u: su, w: sw}), w)]], n)
-        for sgn in {k[0] for k in cor}:        # 8 corners
-            flat([cor[(sgn, i)] for i in range(3)], sgn)
+                    put([(sg({a: -1, u: su, w: sw}), u), (sg({a: 1, u: su, w: sw}), u),
+                         (sg({a: 1, u: su, w: sw}), w), (sg({a: -1, u: su, w: sw}), w)])
+        for sgn in sorted({k[0] for k in cor}):        # 8 corners
+            put([(sgn, i) for i in range(3)])
     elif shape == "head":
         # classic head: round, as wide as the part's smaller side, with rounded rims
         rad, half = min(sx, sz) * 0.48, sy * 0.48
@@ -1960,7 +1993,7 @@ def shape_mesh(shape, size):
         base = len(pos)
         for r_, h_, nr, ny in prof:
             for k in range(seg + 1):
-                an = 2 * np.pi * k / seg
+                an = np.pi / 2 + 2 * np.pi * k / seg       # the seam runs down the back
                 pos.append([r_ * np.cos(an), h_, r_ * np.sin(an)])
                 nrm.append([nr * np.cos(an), ny, nr * np.sin(an)])
         for i in range(len(prof) - 1):
@@ -1974,12 +2007,21 @@ def shape_mesh(shape, size):
     pos = np.array(pos, dtype=np.float64)
     nrm = np.array(nrm, dtype=np.float64)
     faces = np.array(faces, dtype=np.int64)
+    uv = np.zeros((len(pos), 2))
+    if shape == "limb":
+        uv = np.array(uvs)
+    elif shape == "head":
+        # the face picture sits flat on the front half; the back only touches its (clear) border
+        r = max(min(sx, sz) * 0.48, 1e-6)
+        first = np.arange(len(pos)) % 33 <= 16          # half a turn from the seam, on -X
+        uv[:, 0] = np.where(pos[:, 2] < 1e-6, 0.5 - pos[:, 0] / (2 * r), np.where(first, 1.0, 0.0))
+        uv[:, 1] = 0.5 - pos[:, 1] / max(sy * 0.96, 1e-6)
     # keep every triangle facing outwards (so Blender's shading matches the normals)
     a, b, c = pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]]
     fn = np.cross(b - a, c - a)
     wrong = (fn * (nrm[faces[:, 0]] + nrm[faces[:, 1]] + nrm[faces[:, 2]])).sum(1) < 0
     faces[wrong] = faces[wrong][:, [0, 2, 1]]
-    return {"pos": pos, "nrm": nrm, "uv": np.zeros((len(pos), 2)), "faces": faces, "bones": [],
+    return {"pos": pos, "nrm": nrm, "uv": uv, "faces": faces, "bones": [],
             "skin_idx": None, "skin_w": None}
 
 
@@ -2017,14 +2059,20 @@ def build_rig(ev, props):
     else:
         _state["offset"] = _new_offset(ev, props, at)
         rig["roblox_offset"] = _state["offset"]
-    if old is not None:
-        rig.matrix_world.identity()             # bones below are placed in world space
+    # the armature's origin goes to the character's feet; whatever hangs on it stays put
+    kids_at = [(o, o.matrix_world.copy()) for o in rig.children]
+    origin = _rbx_point(at, props)
+    import mathutils
+    rig.matrix_world = mathutils.Matrix.Translation(origin.tolist())
+    bpy.context.view_layer.update()
+    for o, mw in kids_at:
+        o.matrix_world = mw
     alias = {}                                  # part key -> {name in its mesh: name in the rig}
     for b in bones:
         for k in (b.get("hosts") or []):
             alias.setdefault(str(k), {})[str(b.get("o"))] = b["n"]
     rig["roblox_alias"] = json.dumps(alias)
-    heads = [_rbx_point(b["pos"], props) for b in bones]
+    heads = [_rbx_point(b["pos"], props) - origin for b in bones]
     parts = []
     for pp in plist:
         bi = int(pp.get("b", 0))
@@ -2041,7 +2089,7 @@ def build_rig(ev, props):
     own = {}                                   # bone -> the part it was made for (its joint's part)
     for b in bones:
         if b.get("part") and b.get("pcf"):
-            own[b["n"]] = {"center": _rbx_point(b["pcf"][0:3], props),
+            own[b["n"]] = {"center": _rbx_point(b["pcf"][0:3], props) - origin,
                            "size": float(np.max(np.abs(np.array(b.get("size") or [1, 1, 1], dtype=np.float64)))) / props.studs_per_meter}
     rig["roblox_has_skin_bones"] = any(not b.get("part") for b in bones)
 
@@ -2140,8 +2188,10 @@ def _apply_studio_event(ev, props):
         # Studio shows an older mesh (undo?) - never rebuild over work done in Blender
         _state["status"] = "Studio shows an older mesh for %s - kept yours (send it again to update Studio)" % obj.name
         return
-    tex_name = str(ev.get("texture") or "")
+    tex_name = str(ev.get("texture") or ev.get("asset") or "")
     look = str(ev.get("look") or "opaque")
+    if ev.get("clothes"):
+        tex_name, look = json.dumps(ev["clothes"], sort_keys=True), "overlay"
     color = ev.get("color") or [1, 1, 1]
     transparency = float(ev.get("transparency") or 0)
     scale_key = json.dumps([round(float(x), 4) for x in (ev.get("scale") or ev.get("size") or [])])
@@ -2162,14 +2212,14 @@ def _apply_studio_event(ev, props):
             for m in old:
                 if m.users == 0:
                     bpy.data.materials.remove(m)
-            img = _studio_image(props, tex_name)
+            img = _event_image(props, ev)
             obj.data.materials.append(make_material(obj.name, img, look, color, transparency))
         else:
             _set_colour(obj, ev)
             obj["roblox_look_key"] = "%s|%s|%.3f" % (tex_name, look, transparency)
         return
     if ev.get("shape"):
-        mesh = shape_mesh(ev["shape"], ev.get("size") or [1, 1, 1])
+        mesh = shape_mesh(ev["shape"], ev.get("size") or [1, 1, 1], ev.get("area"))
         ev = dict(ev)
         ev.pop("size", None)          # the shape already has its size
     else:
@@ -2192,7 +2242,7 @@ def _apply_studio_event(ev, props):
     if obj is not None:
         name = obj.name
         _remove_object(obj)
-    img = _studio_image(props, tex_name)
+    img = _event_image(props, ev)
     new = build_object(name, mesh, props, scale, img, look, color, transparency, matrix, rig=rig, bone=ev.get("bone"), key=key)
     if rig is None and new.parent is not None and matrix is not None:
         new.parent.matrix_world = matrix
@@ -2247,14 +2297,139 @@ def _set_colour(obj, ev):
         return
 
 
+_R15_AREA = {"torso": ("R15CompositTorsoBase", 388, 272), "left_arm": ("R15CompositLeftArmBase", 264, 284),
+             "right_arm": ("R15CompositRightArmBase", 264, 284)}
+
+
+def _over(under, top):
+    """top painted over under (both straight-alpha RGBA arrays of one size)."""
+    a, b = top[:, :, 3:4], under[:, :, 3:4]
+    out = a + b * (1 - a)
+    rgb = (top[:, :, :3] * a + under[:, :, :3] * b * (1 - a)) / np.maximum(out, 1e-6)
+    return np.concatenate([rgb, out], axis=2)
+
+
+def _sample(px, u, v):
+    """Smoothly read a top-down RGBA array at u, v (0-1), without colour bleeding from clear spots."""
+    h, w = px.shape[:2]
+    x, y = np.clip(u * w - 0.5, 0, w - 1), np.clip(v * h - 0.5, 0, h - 1)
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    pm = np.concatenate([px[:, :, :3] * px[:, :, 3:4], px[:, :, 3:4]], axis=2)
+    r = (pm[y0, x0] * (1 - fx) + pm[y0, x1] * fx) * (1 - fy) + (pm[y1, x0] * (1 - fx) + pm[y1, x1] * fx) * fy
+    r[:, :3] /= np.maximum(r[:, 3:4], 1e-6)
+    return r
+
+
+def _project(guide, tpl, w, h, scale):
+    """Lays a clothing template out the way a body's own UVs expect it, with Roblox's layout mesh
+    (positions = place on the body picture, UVs = place on the template)."""
+    out = np.zeros((h * scale, w * scale, 4))
+    P = np.round(guide["pos"][:, :2].astype(np.float64))
+    P[:, 1] = h - P[:, 1]
+    P *= scale
+    for f in guide["faces"]:
+        a, b, c = P[f]
+        d = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        if abs(d) < 1e-9:
+            continue
+        x0, x1 = int(max(np.floor(min(a[0], b[0], c[0])), 0)), int(min(np.ceil(max(a[0], b[0], c[0])), w * scale))
+        y0, y1 = int(max(np.floor(min(a[1], b[1], c[1])), 0)), int(min(np.ceil(max(a[1], b[1], c[1])), h * scale))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        X, Y = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
+        s_ = ((X - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (Y - a[1])) / d
+        t_ = ((b[0] - a[0]) * (Y - a[1]) - (X - a[0]) * (b[1] - a[1])) / d
+        on = (s_ > -1e-6) & (t_ > -1e-6) & (s_ + t_ < 1 + 1e-6)
+        if on.any():
+            s1, t1 = s_[on][:, None], t_[on][:, None]
+            uv = guide["uv"][f[0]] * (1 - s1 - t1) + guide["uv"][f[1]] * s1 + guide["uv"][f[2]] * t1
+            out[y0:y1, x0:x1][on] = _sample(tpl, uv[:, 0], uv[:, 1])
+    return out
+
+
+def _clothes_image(props, cl):
+    """One picture for a body part: pants, shirt and T-shirt on top of each other, see-through where
+    the skin shows. None if nothing could be loaded."""
+    layout, area = str(cl.get("layout")), str(cl.get("area"))
+    names = [str(cl.get(k) or "") for k in ("pants", "shirt", "graphic")]
+    spot = "all" if layout == "template" and area != "torso" else area
+    name = "Roblox clothes %s %s %s" % (layout, spot, hashlib.sha1("|".join(names).encode()).hexdigest()[:8])
+    if layout == "template" and area != "torso":
+        name += " legs" if "leg" in area else " arms"
+    img = bpy.data.images.get(name)
+    if img is not None:
+        return img
+    px = {}
+    for k, n in zip(("pants", "shirt", "graphic"), names):
+        src = _studio_image(props, n) if n else None
+        if src is not None and src.size[0] > 0:
+            px[k] = _image_rgba(src)[::-1].astype(np.float64)
+    if "graphic" in px:                                # a T-shirt is a square on the front of the torso
+        base = px.get("shirt")
+        if base is None:
+            base = np.zeros((559, 585, 4))
+        h, w = base.shape[:2]
+        x0, x1, y0, y1 = int(231 / 585 * w), int(359 / 585 * w), int(74 / 559 * h), int(202 / 559 * h)
+        X, Y = np.meshgrid((np.arange(x1 - x0) + 0.5) / (x1 - x0), (np.arange(y1 - y0) + 0.5) / (y1 - y0))
+        base = base.copy()
+        base[y0:y1, x0:x1] = _over(base[y0:y1, x0:x1], _sample(px["graphic"], X.ravel(), Y.ravel()).reshape(y1 - y0, x1 - x0, 4))
+        px["shirt"] = base
+    layers = [px[k] for k in ("pants", "shirt") if k in px]
+    if not layers:
+        return None
+
+    def guide(n):
+        return read_mesh(_file(props, "/blender/file?kind=asset&name=avatar/compositing/%s.mesh" % n))
+    if layout == "r15":
+        g, w, h = _R15_AREA[area.replace("leg", "arm")]
+        g = guide(g)
+        layers = [_project(g, t, w, h, 2) for t in layers]
+    elif layout == "r6":
+        layers = [_project(guide("CompositPantsTemplate" if k == "pants" else "CompositShirtTemplate"), px[k], 1024, 512, 1)
+                  for k in ("pants", "shirt") if k in px]
+    out = layers[0]
+    for t in layers[1:]:
+        if t.shape != out.shape:
+            h, w = out.shape[:2]
+            X, Y = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
+            t = _sample(t, X.ravel(), Y.ravel()).reshape(h, w, 4)
+        out = _over(out, t)
+    h, w = out.shape[:2]
+    img = bpy.data.images.new(name, w, h, alpha=True)
+    img.pixels.foreach_set(out[::-1].astype(np.float32).ravel())
+    img.update()
+    img.pack()
+    return img
+
+
+def _event_image(props, ev):
+    if ev.get("clothes"):
+        img = _clothes_image(props, ev["clothes"])
+        if img is not None:
+            return img
+    if ev.get("asset"):
+        try:
+            return _studio_image(props, "asset:" + str(ev["asset"]))
+        except Exception:
+            return None                                # this Studio doesn't have that picture
+    return _studio_image(props, str(ev.get("texture") or ""))
+
+
 def _studio_image(props, tex_name):
     if not tex_name:
         return None
     existing = bpy.data.images.get("Roblox " + tex_name)
     if existing is not None:
         return existing
-    data = _file(props, "/blender/file?kind=tex&name=" + tex_name)
-    path = os.path.join(tempfile.gettempdir(), "roblox_mesh_tools_in_" + tex_name)
+    if tex_name.startswith("asset:"):
+        data = _file(props, "/blender/file?kind=asset&name=" + tex_name[6:])
+        tex_file = tex_name.split("/")[-1]
+    else:
+        data = _file(props, "/blender/file?kind=tex&name=" + tex_name)
+        tex_file = tex_name
+    path = os.path.join(tempfile.gettempdir(), "roblox_mesh_tools_in_" + tex_file)
     with open(path, "wb") as f:
         f.write(data)
     img = bpy.data.images.load(path)

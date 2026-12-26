@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "8.4" -- keep in sync with version.json
+local PLUGIN_VERSION = "8.5" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -68,6 +68,7 @@ local DEFAULTS = {
 	blenderBackup = true, -- keep the original of a Studio part before Blender first changes it
 	blenderSendBones = true, -- "Send to Blender": the armature + weights
 	blenderSendTextures = true,
+	blenderSendClothes = true, -- shirt, pants, T-shirt and face of a character
 	blenderSendPlain = true, -- blocks, balls, wedges ... (not only meshes)
 	blenderSendAccessories = true, -- hats, hair, other Accessory parts
 	blenderSync = true, -- parts sent with "Send to Blender" keep Blender up to date as you change them
@@ -6097,6 +6098,7 @@ local function buildSettingsPage(ctx)
 	add(toggle("Bones / rig + weights", "blenderSendBones", nx()))
 	add(dimText("Off = shapes only. Don't send such a shape back onto a mesh that bends: it has no weights.", nx(), 10))
 	add(toggle("Textures", "blenderSendTextures", nx()))
+	add(toggle("Shirts, pants, T-shirts and faces", "blenderSendClothes", nx()))
 	add(toggle("Plain parts (blocks, balls, wedges)", "blenderSendPlain", nx()))
 	add(toggle("Accessories (hats, hair)", "blenderSendAccessories", nx()))
 	add(toggle("Keep a copy of my original before Blender changes it", "blenderBackup", nx()))
@@ -6652,6 +6654,54 @@ end)
 		return true
 	end
 
+	-- Shirt / pants / T-shirt of the character this body part belongs to. Studio paints them on by
+	-- itself; no part says so. area = which piece of the clothing this part shows.
+	local CLOTHES_AREA = {
+		["Torso"] = "torso", ["Left Arm"] = "left_arm", ["Right Arm"] = "right_arm", ["Left Leg"] = "left_leg", ["Right Leg"] = "right_leg",
+		UpperTorso = "torso", LowerTorso = "torso",
+		LeftUpperArm = "left_arm", LeftLowerArm = "left_arm", LeftHand = "left_arm",
+		RightUpperArm = "right_arm", RightLowerArm = "right_arm", RightHand = "right_arm",
+		LeftUpperLeg = "left_leg", LeftLowerLeg = "left_leg", LeftFoot = "left_leg",
+		RightUpperLeg = "right_leg", RightLowerLeg = "right_leg", RightFoot = "right_leg",
+	}
+	local function clothesOf(p, layout)
+		local area, model = CLOTHES_AREA[p.Name], p.Parent
+		if not S.blenderSendClothes or not S.blenderSendTextures or not area or not model or not model:FindFirstChildWhichIsA("Humanoid") then
+			return nil
+		end
+		local function pic(class, prop)
+			local c = model:FindFirstChildWhichIsA(class)
+			return c and idFrom(c[prop]) or nil
+		end
+		local out = { area = area, layout = layout }
+		if string.find(area, "leg") then
+			out.pants = pic("Pants", "PantsTemplate")
+		else
+			out.shirt = pic("Shirt", "ShirtTemplate")
+		end
+		if area == "torso" then
+			out.pants = pic("Pants", "PantsTemplate")
+			out.graphic = pic("ShirtGraphic", "Graphic")
+		end
+		return (out.shirt or out.pants or out.graphic) and out or nil
+	end
+	-- a head's face picture: Roblox id, or the name of one that comes with Studio
+	local function faceOf(p)
+		if not S.blenderSendClothes or not S.blenderSendTextures or p.Name ~= "Head" then
+			return nil, nil
+		end
+		for _, d in ipairs(p:GetChildren()) do
+			if d:IsA("Decal") and d.Face == Enum.NormalId.Front and d.Transparency < 1 then
+				local t = d.Texture
+				if t == "" then
+					t = contentUri(d, "TextureContent")
+				end
+				return idFrom(t), string.match(t, "^rbxasset://(textures/[%w_%-]+%.png)$")
+			end
+		end
+		return nil, nil
+	end
+
 	-- What Blender needs to rebuild the part (nil = not a mesh Blender can get)
 	local function describe(p)
 		local holder = meshHolder(p)
@@ -6717,6 +6767,9 @@ end)
 					if S.blenderSendTextures and (over > 0 or base > 0) then
 						ev.textureId = string.format("%d", over > 0 and over or base)
 					end
+					if not ev.textureId then
+						ev.clothes = clothesOf(p, "r6")
+					end
 					ev.cframe = { (cf - shiftOf(p)):GetComponents() }
 					return ev
 				end
@@ -6736,6 +6789,12 @@ end)
 			ev.shape = shape
 			ev.size = { size.X, size.Y, size.Z }
 			ev.look = "opaque"
+			if shape == "limb" then
+				ev.clothes = clothesOf(p, "template")
+				ev.area = CLOTHES_AREA[p.Name]
+			elseif shape == "head" then
+				ev.textureId, ev.asset = faceOf(p)
+			end
 			ev.cframe = { cf:GetComponents() }
 			return ev
 		elseif holder then
@@ -6758,6 +6817,14 @@ end)
 			ev.texture = file
 		elseif tex ~= "" then
 			ev.textureId = idFrom(tex)
+		end
+		if tex == "" then
+			-- nothing of its own: clothes (body parts) or the face (heads) over the skin colour
+			ev.clothes = clothesOf(p, "r15")
+			ev.textureId, ev.asset = faceOf(p)
+			if ev.clothes or ev.textureId or ev.asset then
+				look = "overlay"
+			end
 		end
 		ev.look = look
 		ev.cframe = { (cf - shiftOf(p)):GetComponents() } -- in Blender's space (minus the camera shift)
