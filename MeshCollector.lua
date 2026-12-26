@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "8.1" -- keep in sync with version.json
+local PLUGIN_VERSION = "8.2" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -6409,6 +6409,29 @@ end)
 		return nil
 	end
 
+	-- Classic (R6) characters: Studio draws these plain Parts with built-in bevelled meshes, or with
+	-- the body part of a package (CharacterMesh). Nothing on the Part itself says so.
+	local R6_LIMBS = {
+		["Torso"] = "Torso",
+		["Left Arm"] = "LeftArm",
+		["Right Arm"] = "RightArm",
+		["Left Leg"] = "LeftLeg",
+		["Right Leg"] = "RightLeg",
+	}
+	local function classicLimb(p) -- false, or true + its CharacterMesh if it has one
+		local body = R6_LIMBS[p.Name]
+		local model = p.Parent
+		if not body or not p:IsA("Part") or not model or not model:FindFirstChildWhichIsA("Humanoid") then
+			return false
+		end
+		for _, d in ipairs(model:GetChildren()) do
+			if d:IsA("CharacterMesh") and d.BodyPart.Name == body and (tonumber(d.MeshId) or 0) > 0 then
+				return true, d
+			end
+		end
+		return true
+	end
+
 	-- What Blender needs to rebuild the part (nil = not a mesh Blender can get)
 	local function describe(p)
 		local holder = meshHolder(p)
@@ -6459,10 +6482,24 @@ end)
 			local sm = p:FindFirstChildWhichIsA("SpecialMesh")
 			if sm and sm.MeshType ~= Enum.MeshType.FileMesh then
 				local mt = sm.MeshType
-				shape = (mt == Enum.MeshType.Head and "head") or (mt == Enum.MeshType.Sphere and "ball")
+				shape = (mt == Enum.MeshType.Head and "head") or (mt == Enum.MeshType.Torso and "limb") or (mt == Enum.MeshType.Sphere and "ball")
 					or (mt == Enum.MeshType.Cylinder and "cylinder") or (mt == Enum.MeshType.Wedge and "wedge") or "block"
 				size = size * sm.Scale
 				cf = p.CFrame * CFrame.new(sm.Offset)
+			elseif classicLimb(p) then
+				local _, cm = classicLimb(p)
+				if cm then
+					local over, base = tonumber(cm.OverlayTextureId) or 0, tonumber(cm.BaseTextureId) or 0
+					ev.meshId = string.format("%d", cm.MeshId)
+					ev.scale = { 1, 1, 1 }
+					ev.look = "overlay"
+					if over > 0 or base > 0 then
+						ev.textureId = string.format("%d", over > 0 and over or base)
+					end
+					ev.cframe = { (cf - shiftOf(p)):GetComponents() }
+					return ev
+				end
+				shape = "limb"
 			elseif p:IsA("WedgePart") then
 				shape = "wedge"
 			elseif p:IsA("CornerWedgePart") then

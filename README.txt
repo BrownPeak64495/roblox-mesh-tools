@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.1
+ROBLOX MESH TOOLS v8.2
 ======================
 
 What's in here
@@ -291,11 +291,15 @@ STUDIO -> BLENDER (and keeping both in sync)
   right place.
   BONES are kept as they are in Studio: position, rotation, parent and
   weights. Bones that are parented but not joined stay that way (a gap, with
-  Blender's dashed line to the parent). Joints (Motor6D, AnimationConstraint)
-  are drawn through their part to be readable; their real rotation is kept
-  and used when sending back. Two different bones with one name become
+  Blender's dashed line to the parent). Every bone is drawn separate,
+  pointing the way it does in Roblox. (Options > "Draw joints through their
+  part" draws shoulder to elbow etc. instead; the data stays the same.) Two different bones with one name become
   "Name" and "Name_2". Face bones that only exist inside a dynamic head's
   mesh are added to the armature. Sent back, your original Bones are reused.
+  Classic R6 arms, legs and torso arrive with their 45-degree bevels (or as
+  their package body part), not as plain blocks. Sending a model again
+  rebuilds objects an older add-on made, weights included. The status line
+  says how many bones a mesh has weights for.
   RIG WITHOUT ITS MESHES (e.g. an .rbxm whose meshes are gone) + the shapes
   from somewhere else (an .obj):
     1. Studio: insert the .rbxm, select the model > toolbar "Send to

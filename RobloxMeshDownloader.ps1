@@ -5,7 +5,7 @@
 #  IDs straight to it (no copy-paste needed).
 # ==========================================================
 
-$AppVersion = '8.1'
+$AppVersion = '8.2'
 $DefaultUpdateUrl = 'https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main'
 $Port = 47820
 
@@ -1760,7 +1760,7 @@ function Resolve-ToBlender($p, [bool]$noWait = $false) {
         # skeleton only: nothing to download
         return @{ type = 'rig'; key = [string]$p.key; name = (Clean-Field ([string]$p.name)); bones = @($p.bones); parts = @($p.parts) }
     }
-    if ([string]$p.shape -match '^(block|ball|cylinder|wedge|cornerwedge|head)$') {
+    if ([string]$p.shape -match '^(block|ball|cylinder|wedge|cornerwedge|head|limb)$') {
         # a plain part: Blender builds the shape itself
         $ev = @{ key = [string]$p.key; name = (Clean-Field ([string]$p.name)); shape = [string]$p.shape
                  look = 'opaque'; transparency = [double]$p.transparency }

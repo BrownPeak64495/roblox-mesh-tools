@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 16, 0),
+    "version": (1, 17, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -1504,20 +1504,18 @@ def _nearly_identity(r):
 
 
 def _place_bone(eb, head, rot, kids, default_len, tidy_tail=None):
-    """Head at the Roblox bone's position, pointing the way the Roblox bone points. The tail only
-    touches a child if the bone really aims at it - Roblox bones are often parented without being
-    joined, and drawing them joined would be wrong. use_connect stays off for the same reason.
+    """Head at the Roblox bone's position, pointing the way the Roblox bone points. The tail always
+    stops short of the next bone: Roblox bones are parented, not joined, and drawing them end to
+    end would look joined. use_connect stays off for the same reason.
 
-    tidy_tail: draw it to there instead (joints, whose own rotation is usually just 'up'). The real
-    rotation is then kept in the bone's roblox_rest property and used when sending back."""
+    tidy_tail (option "Draw joints through their part"): draw it to there instead. The real rotation
+    is then kept in the bone's roblox_rest property and used when sending back."""
     head = np.asarray(head, dtype=np.float64)
     rot = _ortho(np.asarray(rot, dtype=np.float64))
     up = rot[:, 1]
     length = default_len
     if kids:
-        d = [(float(np.linalg.norm(k - head)), k) for k in kids]
-        aimed = [n for n, k in d if np.dot((k - head) / n, up) > 0.985]      # within ~10 degrees
-        length = min(aimed) if aimed else min(n for n, _ in d) * 0.4
+        length = min(float(np.linalg.norm(k - head)) for k in kids) * 0.5
     length = max(length, 1e-3)
     if tidy_tail is not None and np.linalg.norm(tidy_tail - head) > 1e-3:
         eb.head = head.tolist()
@@ -1535,6 +1533,14 @@ def _place_bone(eb, head, rot, kids, default_len, tidy_tail=None):
     fix = shown.T @ rot
     if not _nearly_identity(fix):
         eb["roblox_rest"] = [float(v) for v in fix.reshape(9)]
+
+
+def _real_matrix(eb):
+    m = np.array(eb.matrix, dtype=np.float64)
+    fix = eb.get("roblox_rest")
+    if fix is not None:
+        m[:3, :3] = m[:3, :3] @ np.array(list(fix), dtype=np.float64).reshape(3, 3)
+    return m
 
 
 def _rest_rotation(bone):
@@ -1724,8 +1730,12 @@ def _find_linked(key):
 def _remove_object(o):
     rig = o.parent if (o.parent is not None and o.parent.type == "ARMATURE") else None
     bpy.data.objects.remove(o, do_unlink=True)
-    if rig is not None and not rig.children:
+    if rig is not None and not rig.children and not rig.get("roblox_rig_from_studio"):
         bpy.data.objects.remove(rig, do_unlink=True)
+
+
+BUILD_FORMAT = 2        # goes up when objects from Studio are built differently: old ones get rebuilt
+HEAD_RIM = 0.5
 
 
 def shape_mesh(shape, size):
@@ -1814,8 +1824,62 @@ def shape_mesh(shape, size):
                 faces.extend([[a, a + 1, b], [a + 1, b + 1, b]])
     elif shape == "cylinder":
         ring_body(0, sx, min(sy, sz) / 2, min(sy, sz) / 2)
+    elif shape == "limb":
+        # classic arm / leg / torso: a box with every edge cut off at 45 degrees
+        c = 0.065 * min(sx, sz)
+        ext = [x, y, z]
+        cor = {}
+        for sgn in [(a, b, d) for a in (-1, 1) for b in (-1, 1) for d in (-1, 1)]:
+            for ax_ in range(3):               # the corner point lying on the face along axis ax_
+                cor[(sgn, ax_)] = [sgn[i] * (ext[i] if i == ax_ else ext[i] - c) for i in range(3)]
+
+        def flat(pts, n):
+            n = (np.array(n, dtype=np.float64) / np.linalg.norm(n)).tolist()
+            if len(pts) == 3:
+                tri(*pts, n)
+            else:
+                quad(*pts, n)
+
+        def sg(vals):
+            return tuple(vals[i] for i in range(3))
+        for a in range(3):
+            u, w = [i for i in range(3) if i != a]
+            for sa in (-1, 1):                 # 6 faces
+                n = [0, 0, 0]
+                n[a] = sa
+                flat([cor[(sg({a: sa, u: q, w: r}), a)] for q, r in ((-1, -1), (1, -1), (1, 1), (-1, 1))], n)
+            for su in (-1, 1):                 # 12 edges (running along axis a)
+                for sw in (-1, 1):
+                    n = [0, 0, 0]
+                    n[u], n[w] = su, sw
+                    flat([cor[(sg({a: -1, u: su, w: sw}), u)], cor[(sg({a: 1, u: su, w: sw}), u)],
+                          cor[(sg({a: 1, u: su, w: sw}), w)], cor[(sg({a: -1, u: su, w: sw}), w)]], n)
+        for sgn in {k[0] for k in cor}:        # 8 corners
+            flat([cor[(sgn, i)] for i in range(3)], sgn)
     elif shape == "head":
-        ring_body(1, sy, sx / 2, sz / 2)
+        # classic head: round, as wide as the part's smaller side, with rounded rims
+        rad, half = min(sx, sz) * 0.48, sy * 0.48
+        rim = min(rad, half) * HEAD_RIM
+        prof = [(0.0, -half, 0.0, -1.0)]
+        for k in range(7):
+            t = np.pi / 2 * k / 6
+            prof.append((rad - rim + rim * np.sin(t), -half + rim - rim * np.cos(t), np.sin(t), -np.cos(t)))
+        prof += [(r_, -h_, nr, -ny) for r_, h_, nr, ny in reversed(prof)]
+        seg = 32
+        base = len(pos)
+        for r_, h_, nr, ny in prof:
+            for k in range(seg + 1):
+                an = 2 * np.pi * k / seg
+                pos.append([r_ * np.cos(an), h_, r_ * np.sin(an)])
+                nrm.append([nr * np.cos(an), ny, nr * np.sin(an)])
+        for i in range(len(prof) - 1):
+            for k in range(seg):
+                a = base + i * (seg + 1) + k
+                b = a + seg + 1
+                if prof[i][0] > 1e-9:
+                    faces.append([a, a + 1, b])
+                if prof[i + 1][0] > 1e-9:
+                    faces.append([a + 1, b + 1, b])
     pos = np.array(pos, dtype=np.float64)
     nrm = np.array(nrm, dtype=np.float64)
     faces = np.array(faces, dtype=np.int64)
@@ -1889,8 +1953,14 @@ def build_rig(ev, props):
         o.select_set(False)
     bpy.context.view_layer.objects.active = rig
     bpy.ops.object.mode_set(mode="EDIT")
+    extra = []                                  # bones from inside meshes: (bone, parent name, place on parent)
+    for eb in arm_data.edit_bones:
+        if eb.get("roblox_kind") == "mesh" and eb.parent is not None:
+            extra.append((eb.name, eb.parent.name, np.linalg.inv(_real_matrix(eb.parent)) @ np.array(eb.matrix), eb.length))
+    keep = {e[0] for e in extra}
     for eb in list(arm_data.edit_bones):
-        arm_data.edit_bones.remove(eb)
+        if eb.name not in keep:
+            arm_data.edit_bones.remove(eb)
     made = []
     axr = _axis_matrix(props)
     for i, b in enumerate(bones):
@@ -1904,7 +1974,10 @@ def build_rig(ev, props):
             tidy = head + 2 * (mine["center"] - head)      # through its own part: shoulder -> elbow, neck -> top of head
         elif mine is not None:
             tidy = head + np.array([0, 0, mine["size"] * 0.5])   # root: joint in the middle of its part
-        _place_bone(eb, head, rot, kids, 0.3 / max(props.studs_per_meter, 1e-6), tidy)
+        if props.joints_through_parts:
+            _place_bone(eb, head, rot, kids, 0.3 / max(props.studs_per_meter, 1e-6), tidy)
+        else:
+            _place_bone(eb, head, rot, kids, mine["size"] * 0.3 if mine else 0.3 / max(props.studs_per_meter, 1e-6))
         if mine is not None:
             eb["roblox_kind"] = "joint"
         if b.get("o"):
@@ -1913,6 +1986,17 @@ def build_rig(ev, props):
     for i, b in enumerate(bones):
         if 0 <= b["p"] < len(made) and b["p"] != i:
             made[i].parent = made[b["p"]]
+    left = list(extra)
+    while left:
+        ready = [e for e in left if e[1] not in {q[0] for q in left}] or left
+        for name_, par, rel, ln in ready:
+            eb, pb = arm_data.edit_bones.get(name_), arm_data.edit_bones.get(par)
+            if eb is not None and pb is not None:
+                import mathutils
+                eb.parent = pb
+                eb.matrix = mathutils.Matrix((_real_matrix(pb) @ rel).tolist())
+                eb.length = ln
+        left = [e for e in left if e not in ready]
     bpy.ops.object.mode_set(mode="OBJECT")
     rig.show_in_front = True
     bpy.context.view_layer.objects.active = prev if prev is not None else rig
@@ -1950,7 +2034,12 @@ def apply_studio_event(ev, props):
     color = ev.get("color") or [1, 1, 1]
     transparency = float(ev.get("transparency") or 0)
     scale_key = json.dumps([round(float(x), 4) for x in (ev.get("scale") or ev.get("size") or [])])
-    same_mesh = obj is not None and obj.get("roblox_mesh_id") == mesh_id and obj.get("roblox_scale") == scale_key
+    rig = None
+    if ev.get("rig"):
+        rig = next((o for o in bpy.data.objects if o.type == "ARMATURE" and o.get("roblox_rig_from_studio") == ev["rig"]), None)
+    same_mesh = (obj is not None and obj.get("roblox_mesh_id") == mesh_id and obj.get("roblox_scale") == scale_key
+                 and obj.get("roblox_built") == BUILD_FORMAT and (rig is None or find_armature(obj) == rig)
+                 and (not obj.get("roblox_stiff") or obj["roblox_stiff"] == (ev.get("bone") or obj["roblox_stiff"])))
     same_look = obj is not None and obj.get("roblox_look_key") == "%s|%s|%.3f" % (tex_name, look, transparency)
     if same_mesh:
         # only moved / recoloured: no need to rebuild
@@ -1992,21 +2081,25 @@ def apply_studio_event(ev, props):
         name = obj.name
         _remove_object(obj)
     img = _studio_image(props, tex_name)
-    rig = None
-    if ev.get("rig"):
-        rig = next((o for o in bpy.data.objects if o.type == "ARMATURE" and o.get("roblox_rig_from_studio") == ev["rig"]), None)
     new = build_object(name, mesh, props, scale, img, look, color, transparency, matrix, rig=rig, bone=ev.get("bone"), key=key)
     if rig is None and new.parent is not None and matrix is not None:
         new.parent.matrix_world = matrix
         new.matrix_world = matrix
     new[KEY_PROP] = key
     new["roblox_mesh_id"] = mesh_id
+    new["roblox_built"] = BUILD_FORMAT
     if not props.live:
         props.live = True                    # so edits here go back to the linked part
     new["roblox_scale"] = scale_key
     new["roblox_look_key"] = "%s|%s|%.3f" % (tex_name, look, transparency)
-    _state["status"] = "From Studio: %s (%d tris%s)" % (name, len(mesh["faces"]),
-                                                        ", %d bones" % len(mesh["bones"]) if mesh["bones"] else "")
+    if mesh["bones"] and mesh["skin_idx"] is not None:
+        extra = ", weights on %d bones" % len(new.vertex_groups)
+    elif rig is not None:
+        extra = ", no weights in this mesh - follows the bone %s" % ev.get("bone")
+    else:
+        extra = ""
+    _state["status"] = "From Studio: %s (%d tris%s)" % (name, len(mesh["faces"]), extra)
+    print("Roblox Mesh Tools: " + _state["status"])
 
 
 def _set_colour(obj, ev):
@@ -2346,6 +2439,10 @@ class RMT_Props(bpy.types.PropertyGroup):
     studio_offset: bpy.props.FloatVectorProperty(name="Studio offset", size=3, default=(0.0, 0.0, 0.0),
                                                  description="Studio position (studs) that sits at Blender's centre")
     studio_offset_set: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+    joints_through_parts: bpy.props.BoolProperty(
+        name="Draw joints through their part", default=False,
+        description="Off: bones look like they are in Roblox (separate). On: shoulder to elbow, neck to top of head. "
+                    "Only the drawing changes; send the rig again to see it")
     receive: bpy.props.BoolProperty(
         name="Receive from Studio", default=True,
         description="Parts sent with 'Send to Blender' in Studio show up here, and stay linked both ways")
@@ -2479,6 +2576,7 @@ class RMT_PT_options(bpy.types.Panel):
         col.prop(props, "port")
         col.separator()
         col.prop(props, "center_studio")
+        col.prop(props, "joints_through_parts")
         if props.studio_offset_set:
             r = col.row()
             r.label(text="Studio (%.0f, %.0f, %.0f) is at the centre" % tuple(props.studio_offset))
