@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 18, 0),
+    "version": (1, 19, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import struct
+import threading
 import tempfile
 import time
 import urllib.error
@@ -254,6 +255,12 @@ def build_mesh(obj, depsgraph, props, normal_map=False, mat_index=None, uv_spec=
         pos, nrm, tuv, tng, corner_v, weights, mirrored = _read_mesh(obj, depsgraph, props, None, normal_map, mat_index, uv_spec)
 
     ax = _axis_matrix(props)
+    frame = None
+    if obj.get("roblox_built") and not obj.get("roblox_from_preview"):
+        # a part from Studio: write the mesh in the part's own space, so it keeps its rotation there
+        # (and the joints on it stay right) instead of getting it baked into the mesh
+        frame = _ortho(ax @ np.array(obj.matrix_world, dtype=np.float64)[:3, :3] @ ax.T)
+        ax = frame.T @ ax
     pos = (pos @ ax.T) * props.studs_per_meter
     nrm = nrm @ ax.T
     tng[:, 0:3] = tng[:, 0:3] @ ax.T
@@ -284,6 +291,8 @@ def build_mesh(obj, depsgraph, props, normal_map=False, mat_index=None, uv_spec=
     center = (lo + hi) / 2.0
     verts[:, 0:3] -= center
     info = {"center": [float(c) for c in center], "size": [float(s) for s in (hi - lo)], "over4": over}
+    if frame is not None:
+        info["frame"] = frame
 
     if arm is None and not normal_map:
         data = _write_v2(verts, faces)
@@ -864,6 +873,8 @@ def _material_pieces(obj, props):
 
 
 def send_object(obj, props, depsgraph):
+    if obj.get("roblox_waiting"):
+        del obj["roblox_waiting"]          # sent by hand: from now on it's linked like any other
     key = obj.get(KEY_PROP)
     if not key:
         key = hashlib.sha1(("%s|%f" % (obj.name, time.time())).encode()).hexdigest()[:16]
@@ -922,11 +933,15 @@ def _send_piece(obj, props, depsgraph, key, name, mat_index, look):
 
     off = _stored_offset(obj, props)
     info["pose_center"] = list(info["center"])
+    if info.get("frame") is not None:
+        info["center"] = (info["frame"] @ np.array(info["center"])).tolist()
     info["center"] = [float(c) + float(o) for c, o in zip(info["center"], off)]
     meta = {"key": key, "name": name, "center": info["center"], "size": info["size"],
             "maps": maps, "alpha": look["alpha"], "double": look["double"]}
     if look["tint"] is not None:
         meta["tint"] = look["tint"]
+    if info.get("frame") is not None:
+        meta["rot"] = [round(float(v), 7) for v in info["frame"].reshape(9)]
     if look.get("look"):
         meta["look"] = look["look"]
         meta["color"] = look["color"]
@@ -955,6 +970,9 @@ def _send_piece(obj, props, depsgraph, key, name, mat_index, look):
         obj["roblox_sent_id"] = str(res["id"])
         obj["roblox_sent_center"] = [float(c) for c in info["center"]]
         obj["roblox_sent_size"] = [float(c) for c in info["size"]]
+        obj["roblox_sent_rot"] = [float(v) for v in (info["frame"] if info.get("frame") is not None else np.eye(3)).reshape(9)]
+        if obj.get("roblox_built"):
+            obj["roblox_sig"] = _signature(obj)
         obj["roblox_sent_matrix"] = [float(x) for row in target.matrix_world for x in row]
 
     if mat_index is not None:
@@ -1010,6 +1028,35 @@ def _linked_objects():
     return [o for o in bpy.data.objects if o.type == "MESH" and o.get(KEY_PROP)]
 
 
+def _signature(obj):
+    """Changes when the object is really edited: shape, UVs, weights, place. Blender also reports
+    'changes' for selecting, posing or simply opening a file."""
+    me = obj.data
+    h = hashlib.sha1()
+
+    def add(coll, attr, n, dtype=np.float32):
+        a = np.empty(len(coll) * n, dtype=dtype)
+        coll.foreach_get(attr, a)
+        h.update(np.round(a, 5).tobytes() if dtype is np.float32 else a.tobytes())
+    add(me.vertices, "co", 3)
+    add(me.loops, "vertex_index", 1, np.int32)
+    add(me.polygons, "material_index", 1, np.int32)
+    for l in me.uv_layers:
+        add(l.data, "uv", 2)
+    names = [g.name for g in obj.vertex_groups]
+    h.update(repr([[(names[g.group], round(g.weight, 4)) for g in v.groups if g.group < len(names) and g.weight > 0]
+                   for v in me.vertices]).encode())
+    h.update((np.round(np.array(obj.matrix_world, dtype=np.float64), 4) + 0.0).tobytes())
+    h.update(repr([(m.name, m.type) for m in obj.modifiers]).encode())
+    return h.hexdigest()
+
+
+def _really_edited(obj):
+    if obj.mode == "EDIT":
+        obj.update_from_editmode()
+    return obj.get("roblox_sig") is None or obj["roblox_sig"] != _signature(obj)
+
+
 def _flush():
     scene = bpy.context.scene
     props = scene.roblox_mesh_tools
@@ -1041,6 +1088,7 @@ def _flush():
     _state["dirty"].clear()
     objs = [bpy.data.objects.get(n) for n in names]
     objs = [o for o in objs if o is not None and o.type == "MESH" and o.get(KEY_PROP)]
+    objs = [o for o in objs if _really_edited(o)]       # never send back what you didn't touch
     if objs:
         _state["busy"] = True
         try:
@@ -1072,7 +1120,7 @@ def _on_depsgraph(scene, depsgraph):
                     if info and info.get("arm") == obj.name:
                         _state["pose_dirty"].add(o.name)
                         pose_changed = True
-            elif obj.type == "MESH" and obj.get(KEY_PROP):
+            elif obj.type == "MESH" and obj.get(KEY_PROP) and not obj.get("roblox_waiting"):
                 skinned = obj.get(KEY_PROP) in _state["sent"]
                 # a skinned mesh's geometry "changes" every time its armature moves - poses
                 # handle that, so only resend it when it's moved or really edited
@@ -1084,7 +1132,7 @@ def _on_depsgraph(scene, depsgraph):
             if linked is None:
                 linked = _linked_objects()
             for obj in linked:
-                if obj.data == me:
+                if obj.data == me and not obj.get("roblox_waiting"):
                     _state["dirty"].add(obj.name)
                     mesh_changed = True
     if mesh_changed:
@@ -1522,6 +1570,8 @@ def _follow_studio(obj, ev, props):
     ratio = [float(a) / float(b) if abs(float(b)) > 1e-6 else 1.0 for a, b in zip(size, s0)]
     sent = np.eye(4)
     sent[:3, 3] = list(c0)
+    if obj.get("roblox_sent_rot") is not None:
+        sent[:3, :3] = np.array(list(obj["roblox_sent_rot"]), dtype=np.float64).reshape(3, 3)
     now = _rbx_matrix(ev["cframe"], ratio)
     delta = _to_blender_space(now @ np.linalg.inv(sent), props)
     new = delta @ np.array(list(m0), dtype=np.float64).reshape(4, 4)
@@ -1589,6 +1639,8 @@ def _rest_rotation(bone):
 def _is_stiff(obj):
     """A part from a Studio rig that hangs on one joint (no weights of its own)."""
     b = obj.get("roblox_stiff")
+    if obj.get("roblox_from_preview"):
+        return False               # no Motor6D waiting in Studio: goes there skinned to the shared Bones
     return bool(b) and [g.name for g in obj.vertex_groups] == [b]
 
 
@@ -1646,13 +1698,16 @@ def _depth(bones, i):
 
 
 def _fill_groups(obj, names, idx, wts):
-    groups = {}
-    for v, k in zip(*np.nonzero(wts > 0)):
-        n = names[int(idx[v, k])]
-        g = groups.get(n)
-        if g is None:
-            g = groups[n] = obj.vertex_groups.get(n) or obj.vertex_groups.new(name=n)
-        g.add([int(v)], float(wts[v, k]), "ADD")
+    v, k = np.nonzero(wts > 0)
+    if not len(v):
+        return
+    bone, w = idx[v, k], np.round(wts[v, k].astype(np.float64), 5)
+    for b in np.unique(bone):
+        g = obj.vertex_groups.get(names[int(b)]) or obj.vertex_groups.new(name=names[int(b)])
+        on = bone == b
+        vb, wb = v[on], w[on]
+        for val in np.unique(wb):               # vertices with the same weight in one go
+            g.add(vb[wb == val].tolist(), float(val), "ADD")
 
 
 def _attach_to_rig(obj, rig, bone, mesh):
@@ -2091,7 +2146,8 @@ def _apply_studio_event(ev, props):
     transparency = float(ev.get("transparency") or 0)
     scale_key = json.dumps([round(float(x), 4) for x in (ev.get("scale") or ev.get("size") or [])])
     same_mesh = (obj is not None and obj.get("roblox_mesh_id") == mesh_id and obj.get("roblox_scale") == scale_key
-                 and obj.get("roblox_built") == BUILD_FORMAT and (rig is None or find_armature(obj) == rig)
+                 and obj.get("roblox_built") == BUILD_FORMAT
+                 and bool(obj.get("roblox_nobones")) == bool(ev.get("nobones")) and (rig is None or find_armature(obj) == rig)
                  and (not obj.get("roblox_stiff") or obj["roblox_stiff"] == (ev.get("bone") or obj["roblox_stiff"])))
     same_look = obj is not None and obj.get("roblox_look_key") == "%s|%s|%.3f" % (tex_name, look, transparency)
     if same_mesh:
@@ -2117,7 +2173,9 @@ def _apply_studio_event(ev, props):
         ev = dict(ev)
         ev.pop("size", None)          # the shape already has its size
     else:
-        mesh = read_mesh(_get(props, "/blender/file?kind=mesh&id=" + mesh_id, 10))
+        mesh = read_mesh(_file(props, "/blender/file?kind=mesh&id=" + mesh_id))
+    if ev.get("nobones"):
+        mesh["bones"], mesh["skin_idx"], mesh["skin_w"] = [], None, None
     if ev.get("centerMesh"):
         mid = (mesh["pos"].max(axis=0) + mesh["pos"].min(axis=0)) / 2.0
         mesh["pos"] = mesh["pos"] - mid
@@ -2143,7 +2201,11 @@ def _apply_studio_event(ev, props):
     new["roblox_mesh_id"] = mesh_id
     new["roblox_built"] = BUILD_FORMAT
     new["roblox_offset"] = _state["offset"]
-    if not props.live:
+    new["roblox_nobones"] = bool(ev.get("nobones"))
+    if ev.get("preview"):
+        new["roblox_from_preview"] = True  # from the Inserter: Studio has no such part yet, so Live
+        new["roblox_waiting"] = True       # leaves it alone until you press Send to Studio
+    elif not props.live:
         props.live = True                    # so edits here go back to the linked part
     new["roblox_scale"] = scale_key
     new["roblox_look_key"] = "%s|%s|%.3f" % (tex_name, look, transparency)
@@ -2191,7 +2253,7 @@ def _studio_image(props, tex_name):
     existing = bpy.data.images.get("Roblox " + tex_name)
     if existing is not None:
         return existing
-    data = _get(props, "/blender/file?kind=tex&name=" + tex_name, 10)
+    data = _file(props, "/blender/file?kind=tex&name=" + tex_name)
     path = os.path.join(tempfile.gettempdir(), "roblox_mesh_tools_in_" + tex_name)
     with open(path, "wb") as f:
         f.write(data)
@@ -2241,39 +2303,115 @@ def _self_update(props):
     bpy.app.timers.register(_reload, first_interval=0.2)
 
 
+class _Net:
+    """Talks to Mesh Downloader in the background, so Blender never waits for it. No bpy in here."""
+    def __init__(self):
+        self.port = 47820
+        self.on = False
+        self.stop = False
+        self.ok = False
+        self.lock = threading.Lock()
+        self.events = []
+        self.files = {}
+        self.thread = None
+
+    def fetch(self, path):
+        with self.lock:
+            if path in self.files:
+                return self.files[path]
+        data = _get(self, path, 15)
+        with self.lock:
+            self.files[path] = data
+            while len(self.files) > 200:
+                self.files.pop(next(iter(self.files)))
+        return data
+
+    def paths(self, ev):
+        out = []
+        if ev.get("meshId"):
+            out.append("/blender/file?kind=mesh&id=" + str(ev["meshId"]))
+        if ev.get("texture"):
+            out.append("/blender/file?kind=tex&name=" + str(ev["texture"]))
+        return out
+
+    def run(self):
+        last = 0.0
+        while not self.stop:
+            if not self.on:
+                time.sleep(0.5)
+                continue
+            try:
+                got = json.loads(_get(self, "/blender/incoming", 5).decode("utf-8")).get("events") or []
+                self.ok = True
+            except Exception:
+                self.ok = False
+                time.sleep(2.0)
+                continue
+            for ev in got:
+                last = time.time()
+                for path in self.paths(ev):
+                    try:
+                        self.fetch(path)
+                    except Exception:
+                        pass                    # reported when the part is built
+                with self.lock:
+                    self.events.append(ev)
+            time.sleep(0.1 if time.time() - last < 10 else 0.4)
+
+
+_net = _Net()
+
+
+def _file(props, path):
+    if _net.thread is not None and _net.port == props.port:
+        return _net.fetch(path)
+    return _get(props, path, 10)
+
+
 def _poll_studio():
     try:
-        scene = bpy.context.scene
-        props = scene.roblox_mesh_tools
+        props = bpy.context.scene.roblox_mesh_tools
     except Exception:
-        return 2.0
+        return 1.0
+    _net.port, _net.on = props.port, props.receive
     if not props.receive:
-        return 2.0
-    try:
-        data = json.loads(_get(props, "/blender/incoming", 0.5).decode("utf-8"))
-    except Exception:
-        return 3.0                       # app closed: check less often
-    if time.time() - _state.get("update_check", 0) > 60 and time.time() - _state.get("last_in", 0) > 30:
+        return 1.0
+    if _net.thread is None or not _net.thread.is_alive():
+        _net.stop = False
+        _net.thread = threading.Thread(target=_net.run, daemon=True)
+        _net.thread.start()
+    if _net.ok and time.time() - _state.get("update_check", 0) > 60 and time.time() - _state.get("last_in", 0) > 30:
         _state["update_check"] = time.time()
         _self_update(props)
-    events = data.get("events") or []
-    if not events:
-        # just had something (you're dragging in Studio): keep checking fast for a bit
-        return 0.15 if time.time() - _state.get("last_in", 0) < 5 else 1.0
+    if bpy.context.mode != "OBJECT" and _net.events:
+        return 0.3                              # in the middle of editing: wait until you're done
+    with _net.lock:
+        events, _net.events = _net.events, []
+    if events:
+        _apply_events(events, props)
+    return 0.1
+
+
+def _apply_events(events, props):
     _state["last_in"] = time.time()
     _state["busy"] = True
     _state["quiet_until"] = time.time() + 1.5   # our own changes aren't edits to send back
+    touched = set()
     try:
         for ev in events:
             try:
                 apply_studio_event(ev, props)
+                touched.add(str(ev.get("key") or ""))
             except Exception as e:
                 _state["status"] = "Problem with %s from Studio - %s" % (ev.get("name"), e)
+        bpy.context.view_layer.update()
+        for o in _linked_objects():
+            if o.get("roblox_built") and o.get(KEY_PROP) in touched:
+                o["roblox_sig"] = _signature(o)
     finally:
         _state["busy"] = False
         _state["quiet_until"] = time.time() + 1.5
     _redraw()
-    return 0.15
 
 
 def _norm_name(n):
@@ -2658,6 +2796,7 @@ def unregister():
         bpy.app.timers.unregister(_flush)
     if bpy.app.timers.is_registered(_poll_studio):
         bpy.app.timers.unregister(_poll_studio)
+    _net.stop = True
     try:
         bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
     except Exception:

@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.3
+ROBLOX MESH TOOLS v8.4
 ======================
 
 What's in here
@@ -302,6 +302,15 @@ STUDIO -> BLENDER (and keeping both in sync)
   their package body part), not as plain blocks. Sending a model again
   rebuilds objects an older add-on made, weights included. The status line
   says how many bones a mesh has weights for.
+  FROM THE INSERTER: "To Blender" on a mesh, a model or the parts you picked
+  sends it straight from the library - nothing is put in the place. Press
+  Send to Studio in Blender when you want it there.
+  WHAT GOES ALONG: Settings > Send to Blender (bones, textures, plain parts,
+  accessories).
+  YOUR ORIGINALS ARE SAFE: Blender only sends back objects you really edited
+  or moved (not posed or selected). A changed part keeps its rotation,
+  joints and attachments, and a copy of the original goes to ServerStorage >
+  "Mesh Tools originals" first (can be turned off).
   RIG WITHOUT ITS MESHES (e.g. an .rbxm whose meshes are gone) + the shapes
   from somewhere else (an .obj):
     1. Studio: insert the .rbxm, select the model > toolbar "Send to

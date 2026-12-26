@@ -28,7 +28,7 @@ pcall(function()
 	SerializationService = game:GetService("SerializationService")
 end)
 
-local PLUGIN_VERSION = "8.3" -- keep in sync with version.json
+local PLUGIN_VERSION = "8.4" -- keep in sync with version.json
 local VERSION_URL = "https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main/version.json"
 local PORT = 47820
 local BASE = "http://localhost:" .. PORT
@@ -65,6 +65,11 @@ local DEFAULTS = {
 	blenderSelect = true, -- select a part when it first arrives
 	blenderKeepMoves = true, -- keep where you moved / how you resized a part in Studio when Blender resends it
 	blenderBones = true, -- build Bones and follow poses for meshes sent with an armature
+	blenderBackup = true, -- keep the original of a Studio part before Blender first changes it
+	blenderSendBones = true, -- "Send to Blender": the armature + weights
+	blenderSendTextures = true,
+	blenderSendPlain = true, -- blocks, balls, wedges ... (not only meshes)
+	blenderSendAccessories = true, -- hats, hair, other Accessory parts
 	blenderSync = true, -- parts sent with "Send to Blender" keep Blender up to date as you change them
 	showObjImport = false, -- "Import .obj" in the Inserter (Blender does all of it and more)
 	blenderAtCamera = true, -- new parts from Blender appear where you're looking, not at 0,0,0
@@ -3565,6 +3570,8 @@ Selection.SelectionChanged:Connect(function()
 end)
 end)() -- COLLECTOR BLOCK
 
+local bridge = {} -- things one section offers another (bridge.toBlender: see the Blender section)
+
 -- ===== INSERTER BLOCK =====
 ;(function() -- INSERTER BLOCK (own function, same reason)
 -- =================================================================
@@ -3634,7 +3641,8 @@ infoLabel.Parent = infoCard
 local insertButton = button("Insert", "primary")
 local revealButton = button("Show in folder", "secondary")
 local deleteButton = button("Delete", "secondary")
-buttonRow(2, { insertButton, revealButton, deleteButton }).Parent = infoBlock
+local toBlenderButton = button("To Blender", "secondary")
+buttonRow(2, { insertButton, toBlenderButton, revealButton, deleteButton }).Parent = infoBlock
 local insStatus = dimText("", 3, 11)
 insStatus.Parent = infoBlock
 
@@ -4047,7 +4055,7 @@ local startCardDrag -- forward (drag into the 3D view)
 local insertTarget -- forward
 
 -- these are filled in further down (Inserting section)
-local renameItem, deleteItem
+local renameItem, deleteItem, previewToBlender
 local insScale = {} -- model key -> scale to insert at (nil = as saved)
 
 -- The model's own scale when it was saved (Model:GetScale), or nil
@@ -4082,7 +4090,7 @@ local function buildInspector(m, cache, order, grow, filter, kind)
 	-- header: name (click to rename), Insert, delete, close
 	local nameBox = new("TextBox", {
 		Position = UDim2.fromOffset(10, 6),
-		Size = UDim2.new(1, -196, 0, 22),
+		Size = UDim2.new(1, kind == "mesh" and -248 or -282, 0, 22),
 		BackgroundTransparency = 1,
 		ClearTextOnFocus = false,
 		Text = tostring(m.name),
@@ -4114,6 +4122,13 @@ local function buildInspector(m, cache, order, grow, filter, kind)
 		insertModelBtn.Position = UDim2.new(1, -144, 0, 5)
 	end
 	insertModelBtn.Parent = frame
+	local blenderBtn = button("To Blender", "secondary")
+	blenderBtn.Size = UDim2.fromOffset(80, 24)
+	blenderBtn.Position = UDim2.new(1, kind == "mesh" and -228 or -262, 0, 5)
+	blenderBtn.Parent = frame
+	blenderBtn.MouseButton1Click:Connect(function()
+		previewToBlender({ kind = kind, item = m, scale = insScale[m.key] })
+	end)
 	local trashBtn = button("🗑", "secondary")
 	trashBtn.Size = UDim2.fromOffset(30, 24)
 	trashBtn.Position = UDim2.new(1, -70, 0, 5)
@@ -4234,9 +4249,17 @@ local function buildInspector(m, cache, order, grow, filter, kind)
 	end
 
 	local insertPartBtn = button("Insert part", "primary")
-	insertPartBtn.Size = UDim2.new(1, 0, 0, 26)
+	insertPartBtn.Size = UDim2.new(0.5, -2, 0, 26)
 	insertPartBtn.Position = UDim2.fromOffset(0, y)
 	insertPartBtn.Parent = side
+	local partBlenderBtn = button("To Blender", "secondary")
+	partBlenderBtn.Size = UDim2.new(0.5, -2, 0, 26)
+	partBlenderBtn.Position = UDim2.new(0.5, 2, 0, y)
+	partBlenderBtn.Visible = false
+	partBlenderBtn.Parent = side
+	insertPartBtn:GetPropertyChangedSignal("Visible"):Connect(function()
+		partBlenderBtn.Visible = insertPartBtn.Visible
+	end)
 	y = y + 32
 	local listLabel = text({ Position = UDim2.fromOffset(2, y), Size = UDim2.new(1, -4, 0, 14), Text = "" }, 10, "bold", "dim")
 	listLabel.Parent = side
@@ -4557,6 +4580,11 @@ local function buildInspector(m, cache, order, grow, filter, kind)
 			end)
 		end
 	end
+	partBlenderBtn.MouseButton1Click:Connect(function()
+		if #picked > 0 then
+			previewToBlender({ kind = "parts", item = m, parts = picked, scale = insScale[m.key] })
+		end
+	end)
 	insertPartBtn.MouseButton1Click:Connect(function()
 		if #picked == 1 then
 			insertTarget({ kind = "part", item = m, part = picked[1], scale = insScale[m.key] })
@@ -5184,6 +5212,103 @@ deleteItem = function(kind, item)
 		setInsStatus("Couldn't delete it - " .. tostring(d and d.error or "is Mesh Downloader open?"), RED)
 	end
 end
+
+-- "To Blender": straight from the library, nothing is put in the place. The same item sent again
+-- updates the same objects in Blender (each part keeps its key while Studio is open).
+local blendKeys = {}
+local function blendKey(id)
+	local k = blendKeys[id]
+	if not k then
+		k = string.lower((string.gsub(HttpService:GenerateGUID(false), "%W", "")))
+		blendKeys[id] = k
+	end
+	return k
+end
+previewToBlender = function(target)
+	local m = target.item
+	task.spawn(function()
+		setInsStatus("Sending " .. tostring(m.name) .. " to Blender...", T("dim"))
+		local roots, name = nil, tostring(m.key or m.id)
+		local entry = modelCache[m.key]
+		if m.id and not entry then
+			entry = meshViews[m.id]
+			if not (entry and entry.roots) then
+				local tpl, err = getMeshTemplate(m)
+				if not tpl then
+					setInsStatus("Couldn't load the mesh: " .. tostring(err), RED)
+					return
+				end
+				roots = { tpl }
+			end
+		elseif not entry or entry.loading then
+			entry = waitModel(m)
+		end
+		roots = roots or (entry and entry.roots)
+		if not roots then
+			setInsStatus((entry and entry.err) or "This model couldn't be loaded.", RED)
+			return
+		end
+		local only, want = nil, {}
+		if target.parts then
+			only = {}
+			for _, p in ipairs(target.parts) do
+				want[p.inst] = true
+			end
+		end
+		local clones, n = {}, 0
+		for _, r in ipairs(roots) do
+			local c = r:Clone()
+			local o, cl = r:GetDescendants(), c:GetDescendants()
+			table.insert(o, 1, r)
+			table.insert(cl, 1, c)
+			if target.scale and c:IsA("Model") then
+				pcall(function()
+					c:ScaleTo(target.scale)
+				end)
+			end
+			for i, d in ipairs(cl) do
+				n = n + 1
+				if d:IsA("BasePart") then
+					d:SetAttribute("BlenderKey", blendKey(name .. "|" .. n))
+					d:SetAttribute("BlenderLinked", nil)
+					d:SetAttribute("BlenderOffset", nil)
+					d:SetAttribute("BlenderRigKey", nil)
+					d:SetAttribute("BlenderRigBone", nil)
+					if only and #o == #cl and want[o[i]] then
+						only[d] = true
+					end
+				elseif d:IsA("Model") then
+					d:SetAttribute("BlenderRigKey", blendKey(name .. "|" .. n))
+				end
+			end
+			if m.id and c:IsA("BasePart") then
+				c.Name = m.name
+			end
+			applyLocalTextures(c)
+			table.insert(clones, c)
+		end
+		local ok, good, msg = pcall(bridge.toBlender, clones, only)
+		for _, c in ipairs(clones) do
+			c:Destroy()
+		end
+		if not ok then
+			good, msg = false, tostring(good)
+		end
+		setInsStatus(msg, good and GREEN or RED)
+	end)
+end
+toBlenderButton.MouseButton1Click:Connect(function()
+	if not selected then
+		setInsStatus("Pick a mesh or model first (click its card).", RED)
+		return
+	end
+	previewToBlender({
+		kind = selected.kind,
+		item = selected.item,
+		parts = selected.parts or (selected.part and { selected.part }) or nil,
+		scale = insScale[selected.item.key],
+	})
+end)
 
 renameItem = function(kind, item, name)
 	local body = kind == "mesh" and { mesh = item.id, name = name } or { model = item.key, name = name }
@@ -5967,6 +6092,15 @@ local function buildSettingsPage(ctx)
 	add(toggle("Meshes on one armature share one skeleton", "blenderShareBones", nx()))
 	add(dimText("Separate parts (each with its own texture) bend with the same Bones, so the joints between them stay closed. The Bones go in one part and the parts are grouped in a model named after the armature. Off = every part gets its own copy.", nx(), 10))
 	add(dimText("Off = every resend snaps the part back to where it is in Blender.", nx(), 10))
+	add(sectionTitle("Send to Blender", nx()))
+	add(dimText("What goes along, from the toolbar button and from the Inserter's To Blender buttons.", nx(), 10))
+	add(toggle("Bones / rig + weights", "blenderSendBones", nx()))
+	add(dimText("Off = shapes only. Don't send such a shape back onto a mesh that bends: it has no weights.", nx(), 10))
+	add(toggle("Textures", "blenderSendTextures", nx()))
+	add(toggle("Plain parts (blocks, balls, wedges)", "blenderSendPlain", nx()))
+	add(toggle("Accessories (hats, hair)", "blenderSendAccessories", nx()))
+	add(toggle("Keep a copy of my original before Blender changes it", "blenderBackup", nx()))
+	add(dimText("Copies go in ServerStorage > Mesh Tools originals. Delete them whenever you like.", nx(), 10))
 	add(toggle("Keep parts I send to Blender in sync", "blenderSync", nx()))
 	add(toggle("Show the Import .obj button (Inserter)", "showObjImport", nx(), function()
 		if refreshInserter then
@@ -6311,12 +6445,88 @@ end)
 		return shift
 	end
 
+	local function sameCFrame(a, b)
+		return (a.Position - b.Position).Magnitude < 0.002 and a.UpVector:Dot(b.UpVector) > 0.999999 and a.LookVector:Dot(b.LookVector) > 0.999999
+	end
+	-- The joints on a part, with where they sit on it
+	local function jointsOf(p)
+		local out = {}
+		for _, j in ipairs(p:GetJoints()) do
+			if j:IsA("JointInstance") then
+				table.insert(out, { j = j, first = j.Part0 == p, second = j.Part1 == p, c0 = j.C0, c1 = j.C1, on = j.Enabled })
+			elseif j:IsA("WeldConstraint") then
+				table.insert(out, { j = j, first = j.Part0 == p, second = j.Part1 == p, weld = true, on = j.Enabled })
+			end
+		end
+		return out
+	end
+	-- Gives a Studio part its new place without dragging what's joined to it along, and without
+	-- moving the joints and attachments themselves. to = p, or the part that takes p's place.
+	local function settle(p, to, cf, joints)
+		local delta = cf:ToObjectSpace(p.CFrame) -- old frame seen from the new one
+		for _, r in ipairs(joints) do
+			r.j.Enabled = false
+		end
+		to.CFrame = cf
+		for _, a in ipairs(to:GetChildren()) do
+			if a:IsA("Attachment") and not a:IsA("Bone") then
+				a.CFrame = delta * a.CFrame
+			end
+		end
+		for _, r in ipairs(joints) do
+			if r.first then
+				r.j.Part0 = to
+				if not r.weld then
+					r.j.C0 = delta * r.c0
+				end
+			end
+			if r.second then
+				r.j.Part1 = to
+				if not r.weld then
+					r.j.C1 = delta * r.c1
+				end
+			end
+			r.j.Enabled = r.on
+		end
+	end
+	local function keepOriginal(p)
+		if not S.blenderBackup or not p:GetAttribute("BlenderLinked") or p:GetAttribute("BlenderBackup") then
+			return
+		end
+		pcall(function()
+			local storage = game:GetService("ServerStorage")
+			local folder = storage:FindFirstChild("Mesh Tools originals")
+			if not folder then
+				folder = Instance.new("Folder")
+				folder.Name = "Mesh Tools originals"
+				folder.Parent = storage
+			end
+			local c = p:Clone()
+			for name in pairs(c:GetAttributes()) do
+				if string.sub(name, 1, 7) == "Blender" then
+					c:SetAttribute(name, nil)
+				end
+			end
+			c.Parent = folder
+			p:SetAttribute("BlenderBackup", true)
+		end)
+	end
+	-- the turn a Studio part had when it went to Blender (its mesh comes back in the part's own space)
+	local function turnOf(ev)
+		if type(ev.rot) == "table" and #ev.rot == 9 then
+			return CFrame.new(0, 0, 0, table.unpack(ev.rot))
+		end
+		return CFrame.identity
+	end
+
 	local function updatePart(p, ev, center, size)
+		local fromStudio = p:GetAttribute("BlenderLinked") and true or false
 		local fresh, err = createLocalMeshPart(ev.id, p, LOCAL_PART_OPTIONS)
 		if not fresh then
 			return nil, err
 		end
-		local cf = CFrame.new(center + shiftOf(p))
+		keepOriginal(p)
+		local cf = CFrame.new(center + shiftOf(p)) * turnOf(ev)
 		local newSize = fresh.Size
 		local oldCenter = p:GetAttribute("BlenderCenter")
 		local oldSize = p:GetAttribute("BlenderSize")
@@ -6338,7 +6548,11 @@ end)
 		if swapped then
 			fresh:Destroy()
 			p.Size = newSize
-			p.CFrame = cf
+			if not fromStudio then
+				p.CFrame = cf
+			elseif not sameCFrame(p.CFrame, cf) then
+				settle(p, p, cf, jointsOf(p))
+			end
 			applyLocalLook(p, ev)
 			stamp(p, ev, center, size)
 			rigBones(p, ev)
@@ -6359,6 +6573,7 @@ end)
 		copyAttributesAndTags(p, fresh)
 		fresh.Size = newSize
 		fresh.CFrame = cf
+		local joints = jointsOf(p) -- joints in other parts point at p too: they move over to the new part
 		for _, child in ipairs(p:GetChildren()) do
 			if child:IsA("SpecialMesh") or child:IsA("FileMesh") then
 				child:Destroy() -- the part now is the mesh
@@ -6371,6 +6586,11 @@ end)
 		applyLocalLook(fresh, ev)
 		stamp(fresh, ev, center, size)
 		fresh.Parent = p.Parent
+		settle(p, fresh, cf, joints)
+		local model = p:FindFirstAncestorWhichIsA("Model")
+		if model and model.PrimaryPart == p then
+			model.PrimaryPart = fresh
+		end
 		rigBones(fresh, ev)
 		local sel = Selection:Get()
 		local wasSelected = false
@@ -6438,8 +6658,9 @@ end)
 		local meshUri, tex, look, cf = "", "", "opaque", p.CFrame
 		local ev = {
 			key = p:GetAttribute("BlenderKey"),
-			rig = p:GetAttribute("BlenderRigKey"),
-			bone = p:GetAttribute("BlenderRigBone"),
+			rig = S.blenderSendBones and p:GetAttribute("BlenderRigKey") or nil,
+			bone = S.blenderSendBones and p:GetAttribute("BlenderRigBone") or nil,
+			nobones = not S.blenderSendBones or nil,
 			name = p.Name,
 			color = { p.Color.R, p.Color.G, p.Color.B },
 			transparency = p.Transparency,
@@ -6493,7 +6714,7 @@ end)
 					ev.meshId = string.format("%d", cm.MeshId)
 					ev.scale = { 1, 1, 1 }
 					ev.look = "overlay"
-					if over > 0 or base > 0 then
+					if S.blenderSendTextures and (over > 0 or base > 0) then
 						ev.textureId = string.format("%d", over > 0 and over or base)
 					end
 					ev.cframe = { (cf - shiftOf(p)):GetComponents() }
@@ -6531,7 +6752,9 @@ end)
 			return nil
 		end
 		local file = string.match(tex, "^[%w_%.%-]+%.%a+$") or string.match(tex, "meshtools/textures/([%w_%.%-]+%.%a+)$")
-		if file then
+		if not S.blenderSendTextures then
+			look = "opaque"
+		elseif file then
 			ev.texture = file
 		elseif tex ~= "" then
 			ev.textureId = idFrom(tex)
@@ -6764,26 +6987,37 @@ end)
 		return bones, partList, boneOfPart
 	end
 
-	local function sendSelection()
+	-- roots: what to send. only: nil, or a set of the parts wanted from them. preview: copies from the
+	-- Inserter that aren't in the place, so nothing to keep in sync. Returns ok, message.
+	local function sendToBlender(roots, only, preview)
 		local parts, seen = {}, {}
+		local function wanted(p)
+			if only and not only[p] then
+				return false
+			end
+			if not S.blenderSendAccessories and p:FindFirstAncestorWhichIsA("Accoutrement") then
+				return false
+			end
+			local ev = describe(p)
+			return ev and (S.blenderSendPlain or not ev.shape or ev.shape == "limb" or ev.shape == "head")
+		end
 		local function consider(inst)
 			if inst:IsA("SpecialMesh") or inst:IsA("FileMesh") then
 				inst = inst.Parent
 			end
-			if inst and inst:IsA("BasePart") and not seen[inst] and describe(inst) then
+			if inst and inst:IsA("BasePart") and not seen[inst] and wanted(inst) then
 				seen[inst] = true
 				table.insert(parts, inst)
 			end
 		end
-		for _, s in ipairs(Selection:Get()) do
-			consider(s)
-			for _, d in ipairs(s:GetDescendants()) do
+		for _, r in ipairs(roots) do
+			consider(r)
+			for _, d in ipairs(r:GetDescendants()) do
 				consider(d)
 			end
 		end
-		if #parts == 0 and not (#Selection:Get() > 0) then
-			warn("[Mesh Tools] Send to Blender: select parts or a model first.")
-			return
+		if #roots == 0 then
+			return false, "select parts or a model first."
 		end
 		-- rigs in the selection (a model with joints or Bones), sent first
 		local list, rigOfPart = {}, {}
@@ -6821,7 +7055,7 @@ end)
 			end
 			return best and { best } or {}
 		end
-		for _, sel in ipairs(Selection:Get()) do
+		for _, sel in ipairs(S.blenderSendBones and roots or {}) do
 			for _, model in ipairs(rigsFor(sel)) do
 				if not rigSeen[model] then
 					rigSeen[model] = true
@@ -6840,21 +7074,32 @@ end)
 				end
 			end
 		end
-		local finish = beginRecording("Send to Blender")
+		local finish = not preview and beginRecording("Send to Blender") or nil
 		for _, p in ipairs(parts) do
 			blenderKeyOf(p)
-			p:SetAttribute("BlenderLinked", true)
+			if not preview then
+				p:SetAttribute("BlenderLinked", true)
+			end
 			local r = rigOfPart[p]
 			if r then
 				p:SetAttribute("BlenderRigKey", r.rig) -- in Blender it's attached to this rig's bone
 				p:SetAttribute("BlenderRigBone", r.bone)
 			end
 			local ev = describe(p)
-			lastSent[p] = HttpService:JSONEncode(ev)
+			if preview then
+				ev.preview = true
+			else
+				lastSent[p] = HttpService:JSONEncode(ev)
+				link(p)
+			end
 			table.insert(list, ev)
-			link(p)
 		end
-		finish(true)
+		if finish then
+			finish(true)
+		end
+		if #list == 0 then
+			return false, "nothing here to send (check Settings > Send to Blender)."
+		end
 		-- everything in this send lands together where Blender is looking: tell it the middle and
 		-- the lowest point (added after lastSent, which only tracks the parts themselves)
 		local lo, hi = nil, nil
@@ -6886,25 +7131,29 @@ end)
 		end
 		local d = post(list, false)
 		if not d then
-			warn("[Mesh Tools] Send to Blender: open Mesh Downloader first.")
+			return false, "open Mesh Downloader first."
 		elseif (d.ready or 0) + (d.waiting or 0) == 0 then
-			warn("[Mesh Tools] Send to Blender: nothing here Blender can get (no meshes with a Roblox ID, no rig).")
-		else
-			local msg = string.format("[Mesh Tools] Sent %d part(s) to Blender", (d.ready or 0) + (d.waiting or 0))
-			if (d.waiting or 0) > 0 then
-				msg = msg .. string.format(" - %d downloading first%s", d.waiting, d.hasKey and "" or " (needs your API key in Mesh Downloader)")
-			end
-			print(msg .. ". Turn on 'Receive from Studio' in Blender's Roblox panel if nothing shows up.")
+			return false, "nothing here Blender can get (no meshes with a Roblox ID, no rig)."
 		end
+		local msg = string.format("Sent %d part(s) to Blender%s", #parts, #list > #parts and " with their bones" or "")
+		if (d.waiting or 0) > 0 then
+			msg = msg .. string.format(" - %d downloading first%s", d.waiting, d.hasKey and "" or " (needs your API key in Mesh Downloader)")
+		end
+		return true, msg .. "."
+	end
+	bridge.toBlender = function(roots, only)
+		return sendToBlender(roots, only, true)
 	end
 
 	local sendButton = toolbar:CreateButton("Send to Blender", "Send the selected mesh parts to Blender - they stay linked both ways", "")
 	sendButton.ClickableWhenViewportHidden = true
 	sendButton.Click:Connect(function()
 		sendButton:SetActive(false)
-		local ok, err = pcall(sendSelection)
-		if not ok then
-			warn("[Mesh Tools] Send to Blender: " .. tostring(err))
+		local ok, good, msg = pcall(sendToBlender, Selection:Get())
+		if ok and good then
+			print("[Mesh Tools] " .. msg .. " Turn on 'Receive from Studio' in Blender's Roblox panel if nothing shows up.")
+		else
+			warn("[Mesh Tools] Send to Blender: " .. tostring(ok and msg or good))
 		end
 	end)
 
@@ -7001,7 +7250,7 @@ end)
 				p.Anchored = true
 				p.Material = Enum.Material.SmoothPlastic -- Roblox's Plastic has a faint pattern Blender doesn't
 				local shift = placeShift(ev, center, size)
-				p.CFrame = CFrame.new(center + shift)
+				p.CFrame = CFrame.new(center + shift) * turnOf(ev)
 				if shift ~= Vector3.zero then
 					p:SetAttribute("BlenderOffset", shift)
 				end

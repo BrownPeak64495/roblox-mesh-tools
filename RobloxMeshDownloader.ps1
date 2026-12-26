@@ -5,7 +5,7 @@
 #  IDs straight to it (no copy-paste needed).
 # ==========================================================
 
-$AppVersion = '8.3'
+$AppVersion = '8.4'
 $DefaultUpdateUrl = 'https://raw.githubusercontent.com/BrownPeak64495/roblox-mesh-tools/main'
 $Port = 47820
 
@@ -1730,6 +1730,7 @@ function Receive-BlenderMesh($ctx) {
         center = @([double]$m.center[0], [double]$m.center[1], [double]$m.center[2])
         size = @([double]$m.size[0], [double]$m.size[1], [double]$m.size[2])
     }
+    if ($m.rot) { $ev.rot = [double[]]@($m.rot) }
     if ($m.bones) { $ev.bones = @($m.bones) }
     if ([string]$m.rig -match '^[0-9a-f]{6,40}$') { $ev.rig = [string]$m.rig; $ev.rigName = (Clean-Field ([string]$m.rigName)) }
     $ev.maps = $maps
@@ -1757,6 +1758,8 @@ $script:tickCount = 0
 # A part from Studio, ready once its mesh (and picture) are in the library. $null if still missing.
 function Resolve-ToBlender($p, [bool]$noWait = $false) {
     $ev = Resolve-ToBlenderPart $p $noWait
+    if ($ev -and $p.preview) { $ev.preview = $true }
+    if ($ev -and $p.nobones) { $ev.nobones = $true }
     if ($ev -and [string]$p.batch -match '^[0-9a-f]{6,40}$' -and $p.at) {
         # one "Send to Blender" click: Blender places all of it together, where it's looking
         $ev.batch = [string]$p.batch
@@ -1961,7 +1964,7 @@ function Handle-Request($ctx) {
             Log ("Studio asked for {0} mesh(es): {1} ready, {2} not downloaded." -f ($installed.Count + $missing.Count), $installed.Count, $missing.Count)
             return
         }
-        if ($path -match '^/(blender/(mesh|texture|pose)|toblender)$') { $script:lastActive = Get-Date }
+        if ($path -match '^/(blender/(mesh|texture|pose|file)|toblender)$') { $script:lastActive = Get-Date }
         if ($path -eq '/blender/addon') {
             # the Blender add-on updates itself from here
             $f = Join-Path $PSScriptRoot 'mesh_tools_blender.py'
@@ -2261,12 +2264,22 @@ $timer.Interval = [TimeSpan]::FromMilliseconds(150)
 $timer.Add_Tick({
     # handle every request that's waiting (Blender poses + plugin polls can come several at a time)
     $handled = 0
-    while ($script:ctxTask -and $script:ctxTask.IsCompleted -and $handled -lt 12) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $quietSince = 0
+    while ($script:ctxTask -and $handled -lt 60 -and $sw.ElapsedMilliseconds -lt 140) {
+        if (-not $script:ctxTask.IsCompleted) {
+            # in the middle of a transfer the next request is only moments away: wait for it here
+            # instead of until the next tick, which made every single one take ~150 ms
+            if ($handled -eq 0 -or ((Get-Date) - $script:lastActive).TotalSeconds -gt 1 -or $sw.ElapsedMilliseconds - $quietSince -gt 40) { break }
+            try { [void]$script:ctxTask.Wait(5) } catch { }
+            continue
+        }
         $t = $script:ctxTask
         $script:ctxTask = $null
         if ($script:listener -and $script:listener.IsListening) { $script:ctxTask = $script:listener.GetContextAsync() }
         if ($t.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { Handle-Request $t.Result }
         $handled++
+        $quietSince = $sw.ElapsedMilliseconds
     }
     if ($script:listener -and $script:listener.IsListening) {
         if (((Get-Date) - $script:lastPing).TotalSeconds -lt 8) { Set-Link 'connected' 'Studio plugin connected' }
