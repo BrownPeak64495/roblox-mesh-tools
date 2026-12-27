@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 21, 0),
+    "version": (1, 22, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -2935,7 +2935,7 @@ class _Spread:
             self.holder = g.index
             self.deform.add(g.index)
         t = np.clip(self.dist / max(radius, 1e-9), 0.0, 1.0)
-        w = 1.0 - t * t * (3 - 2 * t)                      # smooth fade
+        w = 1.0 - t                       # even fade: red, yellow, green and blue rings equally wide
         for v in range(len(w)):
             old, new = self.old[v], float(w[v])
             if not self.clear:

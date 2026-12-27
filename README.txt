@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.6
+ROBLOX MESH TOOLS v8.7
 ======================
 
 What's in here
