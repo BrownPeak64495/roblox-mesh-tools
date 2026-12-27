@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.5
+ROBLOX MESH TOOLS v8.6
 ======================
 
 What's in here
@@ -314,6 +314,12 @@ STUDIO -> BLENDER (and keeping both in sync)
   or moved (not posed or selected). A changed part keeps its rotation,
   joints and attachments, and a copy of the original goes to ServerStorage >
   "Mesh Tools originals" first (can be turned off).
+  SPREAD WEIGHT (Blender, Roblox panel, in Edit or Weight Paint mode): pick
+  the bone's vertex group, select the middle vertices, click "Spread weight
+  from selection" and scroll. Full in the middle, fading out along the surface
+  (never through to the other side). The bone's parent takes the rest of the
+  weight, so the fade also shows in Roblox. Click = keep, right-click =
+  cancel, C = clear that bone's old paint, Shift+scroll = small steps.
   RIG WITHOUT ITS MESHES (e.g. an .rbxm whose meshes are gone) + the shapes
   from somewhere else (an .obj):
     1. Studio: insert the .rbxm, select the model > toolbar "Send to

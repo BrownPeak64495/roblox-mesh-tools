@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 20, 0),
+    "version": (1, 21, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -2869,6 +2869,186 @@ class RMT_OT_unlink(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class _Spread:
+    """Weight of one bone's group: full on the selected vertices, fading out along the surface."""
+    def __init__(self, obj, clear=False):
+        import heapq
+        me = obj.data
+        self.obj, self.clear = obj, clear
+        self.gi = obj.vertex_groups.active_index
+        n = len(me.vertices)
+        co = np.empty(n * 3, dtype=np.float64)
+        me.vertices.foreach_get("co", co)
+        m = np.array(obj.matrix_world, dtype=np.float64)[:3, :3]
+        co = co.reshape(-1, 3) @ m.T
+        sel = np.empty(n, dtype=bool)
+        me.vertices.foreach_get("select", sel)
+        # imported meshes are cut open along UV seams: vertices in the same spot count as one
+        size = max(float((co.max(0) - co.min(0)).max()), 1e-9)
+        _, same = np.unique(np.round(co / size * 1e5).astype(np.int64), axis=0, return_inverse=True)
+        same = same.reshape(-1)
+        near = [[] for _ in range(int(same.max()) + 1)]
+        total = count = 0.0
+        ed = np.empty(len(me.edges) * 2, dtype=np.int64)
+        me.edges.foreach_get("vertices", ed)
+        for a, b in ed.reshape(-1, 2):
+            d = float(np.linalg.norm(co[a] - co[b]))
+            a, b = int(same[a]), int(same[b])
+            if a != b:
+                near[a].append((b, d))
+                near[b].append((a, d))
+                total += d
+                count += 1
+        self.step = total / count if count else 0.1
+        dist = np.full(len(near), np.inf)
+        dist[same[sel]] = 0.0
+        heap = [(0.0, int(v)) for v in np.unique(same[sel])]
+        while heap:
+            d, v = heapq.heappop(heap)
+            if d > dist[v]:
+                continue
+            for u, e in near[v]:
+                if d + e < dist[u]:
+                    dist[u] = d + e
+                    heapq.heappush(heap, (d + e, u))
+        self.dist = dist[same]
+        self.far = float(self.dist[np.isfinite(self.dist)].max()) if sel.any() else 0.0
+        self.old = [{g.group: g.weight for g in v.groups} for v in me.vertices]
+        self.now = list(self.old)
+        # who holds the rest of the weight: this bone's parent, else the first other bone
+        arm = find_armature(obj)
+        self.deform = {g.index for g in obj.vertex_groups if arm is not None and g.name in arm.data.bones}
+        self.holder, self.need = None, None
+        bone = arm.data.bones.get(obj.vertex_groups[self.gi].name) if arm is not None else None
+        if bone is not None:
+            other = bone.parent or next((b for b in arm.data.bones if b != bone), None)
+            if other is not None:
+                g = obj.vertex_groups.get(other.name)
+                self.need = other.name
+                self.holder = g.index if g is not None else -1
+
+    def apply(self, radius):
+        groups = self.obj.vertex_groups
+        if self.holder == -1:
+            g = groups.get(self.need) or groups.new(name=self.need)
+            groups.active_index = self.gi
+            self.holder = g.index
+            self.deform.add(g.index)
+        t = np.clip(self.dist / max(radius, 1e-9), 0.0, 1.0)
+        w = 1.0 - t * t * (3 - 2 * t)                      # smooth fade
+        for v in range(len(w)):
+            old, new = self.old[v], float(w[v])
+            if not self.clear:
+                new = max(new, old.get(self.gi, 0.0))
+            if (w[v] <= 0 and not self.clear) or (new <= 0 and self.gi not in old):
+                want = old
+            else:
+                want = dict(old)
+                want[self.gi] = new
+                if self.holder is not None:
+                    rest = {g: x for g, x in old.items() if g != self.gi and g in self.deform and x > 0}
+                    tot = sum(rest.values())
+                    if tot <= 0:
+                        rest, tot = {self.holder: 1.0}, 1.0
+                    for g, x in rest.items():
+                        want[g] = x / tot * (1.0 - new)
+            self.write(v, want)
+
+    def write(self, v, want):
+        now = self.now[v]
+        if want is now or want == now:
+            return
+        for g in now:
+            if want.get(g, 0.0) <= 0:
+                self.obj.vertex_groups[g].remove([v])
+        for g, x in want.items():
+            if x > 0 and now.get(g) != x:
+                self.obj.vertex_groups[g].add([v], x, "REPLACE")
+        self.now[v] = want
+
+    def undo(self):
+        for v in range(len(self.old)):
+            self.write(v, self.old[v])
+
+
+class RMT_OT_spread(bpy.types.Operator):
+    bl_idname = "roblox_mesh_tools.spread_weight"
+    bl_label = "Spread weight from selection"
+    bl_description = ("Paints the selected vertices full for the chosen vertex group and fades out from there, along the "
+                      "surface. Scroll to spread it further, click to keep it, right-click to cancel")
+    bl_options = {"REGISTER", "UNDO"}
+    radius: bpy.props.FloatProperty(name="Spread", default=0.0, min=0.0, subtype="DISTANCE", options={"SKIP_SAVE"})
+    clear: bpy.props.BoolProperty(name="Clear old paint of this bone", default=False, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH" and o.mode in {"EDIT", "WEIGHT_PAINT"} and o.vertex_groups.active is not None
+
+    def start(self, context):
+        obj = context.active_object
+        if obj.mode != "WEIGHT_PAINT":
+            bpy.ops.object.mode_set(mode="WEIGHT_PAINT")       # so the colours show while scrolling
+        if not any(v.select for v in obj.data.vertices):
+            self.report({"WARNING"}, "Select the middle vertices first (Tab, click them)")
+            return None
+        return _Spread(obj, self.clear)
+
+    def execute(self, context):
+        sp = self.start(context)
+        if sp is None:
+            return {"CANCELLED"}
+        sp.apply(self.radius or sp.step * 3)
+        context.active_object.data.update()
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        self._sp = self.start(context)
+        if self._sp is None:
+            return {"CANCELLED"}
+        self.radius = self._sp.step * 3
+        self.show(context)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def show(self, context):
+        self._sp.clear = self.clear
+        self._sp.apply(self.radius)
+        self._sp.obj.data.update()
+        if context.area is not None:
+            context.area.tag_redraw()
+        if context.workspace is not None:
+            context.workspace.status_text_set(
+                "Spread weight of '%s':   Scroll = wider / narrower    Click or Enter = keep    Right-click or Esc = cancel    "
+                "C = clear this bone's old paint (%s)" % (self._sp.obj.vertex_groups[self._sp.gi].name, "on" if self.clear else "off"))
+
+    def done(self, context, result):
+        if context.workspace is not None:
+            context.workspace.status_text_set(None)
+        self._sp.obj.data.update()
+        self._sp = None
+        return result
+
+    def modal(self, context, event):
+        up = event.type in {"WHEELUPMOUSE", "UP_ARROW", "NUMPAD_PLUS", "EQUAL"}
+        down = event.type in {"WHEELDOWNMOUSE", "DOWN_ARROW", "NUMPAD_MINUS", "MINUS"}
+        if (up or down) and event.value == "PRESS":
+            k = 1.05 if event.shift else 1.18
+            self.radius = min(max(self.radius * (k if up else 1 / k), self._sp.step * 0.2), self._sp.far * 2 + self._sp.step)
+            self.show(context)
+        elif event.type == "C" and event.value == "PRESS":
+            self.clear = not self.clear
+            self.show(context)
+        elif event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"} and event.value == "PRESS":
+            return self.done(context, {"FINISHED"})
+        elif event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
+            self._sp.undo()
+            return self.done(context, {"CANCELLED"})
+        elif event.type in {"MIDDLEMOUSE", "MOUSEMOVE", "INBETWEEN_MOUSEMOVE", "TIMER"}:
+            return {"PASS_THROUGH"}                              # turning the view still works
+        return {"RUNNING_MODAL"}
+
+
 class RMT_PT_panel(bpy.types.Panel):
     bl_label = "Send to Studio"
     bl_idname = "RMT_PT_panel"
@@ -2894,6 +3074,12 @@ class RMT_PT_panel(bpy.types.Panel):
         act = context.active_object
         if act is not None and act.type == "ARMATURE":
             self.layout.operator("roblox_mesh_tools.attach", icon="ARMATURE_DATA")
+        if act is not None and act.type == "MESH" and act.mode in {"EDIT", "WEIGHT_PAINT"}:
+            box = self.layout.box()
+            vg = act.vertex_groups.active
+            box.label(text="Bone: " + vg.name if vg else "Pick a vertex group first", icon="GROUP_VERTEX")
+            box.operator("roblox_mesh_tools.spread_weight", icon="WPAINT_HLT")
+            box.label(text="Select the middle, click, then scroll")
         box = self.layout.box()
         box.label(text=_state["status"])
         if _state["connected"] is False:
@@ -2933,7 +3119,7 @@ class RMT_PT_options(bpy.types.Panel):
         col.prop(props, "joints_through_parts")
 
 
-CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_PT_panel, RMT_PT_options)
+CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_OT_spread, RMT_PT_panel, RMT_PT_options)
 
 
 def register():
