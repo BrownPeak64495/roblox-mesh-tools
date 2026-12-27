@@ -1,4 +1,4 @@
-ROBLOX MESH TOOLS v8.7
+ROBLOX MESH TOOLS v8.8
 ======================
 
 What's in here
@@ -320,6 +320,14 @@ STUDIO -> BLENDER (and keeping both in sync)
   (never through to the other side). The bone's parent takes the rest of the
   weight, so the fade also shows in Roblox. Click = keep, right-click =
   cancel, C = clear that bone's old paint, Shift+scroll = small steps.
+  CLEAN QUADS, SAME TEXTURE (REMESH)
+  In Blender: click your mesh in Object Mode > Roblox tab > "Remesh to clean
+  quads (keep UVs)" > choose how many faces > OK. The mesh gets new, evenly
+  laid out square faces. Its UVs, texture, materials, shading and bone weights
+  are put back on. Small pieces such as eyes stay as they were. The old mesh
+  stays in the scene as a hidden "(before remesh)" copy. A mesh with shape
+  keys can't be remeshed.
+
   RIG WITHOUT ITS MESHES (e.g. an .rbxm whose meshes are gone) + the shapes
   from somewhere else (an .obj):
     1. Studio: insert the .rbxm, select the model > toolbar "Send to

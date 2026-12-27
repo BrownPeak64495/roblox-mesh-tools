@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Mesh Tools - Send to Studio",
     "author": "BrownPeak64495",
-    "version": (1, 22, 0),
+    "version": (1, 23, 0),
     "blender": (3, 0, 0),
     "location": "3D View > Sidebar (N) > Roblox",
     "description": "Sends meshes (with bones) straight into Roblox Studio as local .mesh files (no upload) through Mesh Downloader",
@@ -2814,7 +2814,8 @@ class RMT_OT_send(bpy.types.Operator):
         if not objs:
             # an armature is selected: send the meshes it moves
             arms = [o for o in context.selected_objects if o.type == "ARMATURE"]
-            objs = [o for o in context.scene.objects if o.type == "MESH" and find_armature(o) in arms]
+            objs = [o for o in context.scene.objects if o.type == "MESH" and find_armature(o) in arms
+                    and not o.get("rmt_backup")]
         if not objs:
             self.report({"WARNING"}, "Select a mesh object first")
             return {"CANCELLED"}
@@ -3049,6 +3050,367 @@ class RMT_OT_spread(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
+def _closest_on_tris(p, a, b, c):
+    """Closest point to p on each triangle -> (distance squared, barycentric weights)."""
+    ab, ac, ap = b - a, c - a, p - a
+    d00, d01, d11 = (ab * ab).sum(1), (ab * ac).sum(1), (ac * ac).sum(1)
+    d20, d21 = (ap * ab).sum(1), (ap * ac).sum(1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-30)
+    v, w = (d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den
+    best = np.stack([1 - v - w, v, w], axis=1)
+    out = (best < 0).any(axis=1)
+    dist = np.where(out, np.inf, ((best[:, :1] * a + best[:, 1:2] * b + best[:, 2:] * c - p) ** 2).sum(1))
+    for i, j, P, Q in ((0, 1, a, b), (1, 2, b, c), (2, 0, c, a)):            # the three edges
+        e = Q - P
+        t = np.clip(((p - P) * e).sum(1) / np.maximum((e * e).sum(1), 1e-30), 0, 1)
+        d = ((P + e * t[:, None] - p) ** 2).sum(1)
+        on = d < dist
+        dist = np.where(on, d, dist)
+        q = np.zeros_like(best)
+        q[:, i], q[:, j] = 1 - t, t
+        best[on] = q[on]
+    return dist, best
+
+
+class _OldSurface:
+    """A mesh before remeshing: finds the texture spot, weights and shading for points on the new one."""
+    def __init__(self, me):
+        from mathutils.bvhtree import BVHTree
+        me.calc_loop_triangles()
+        n = len(me.loop_triangles)
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+        self.co = co.reshape(-1, 3)
+        tl, tv = np.empty(n * 3, dtype=np.int64), np.empty(n * 3, dtype=np.int64)
+        me.loop_triangles.foreach_get("loops", tl)
+        me.loop_triangles.foreach_get("vertices", tv)
+        self.tl, self.tv = tl.reshape(-1, 3), tv.reshape(-1, 3)
+        self.mat = np.empty(n, dtype=np.int64)
+        me.loop_triangles.foreach_get("material_index", self.mat)
+        self.uvs = {}
+        for l in me.uv_layers:
+            u = np.empty(len(me.loops) * 2)
+            l.data.foreach_get("uv", u)
+            self.uvs[l.name] = u.reshape(-1, 2)
+        nr = np.empty(len(me.loops) * 3)
+        me.corner_normals.foreach_get("vector", nr)
+        self.nrm = nr.reshape(-1, 3)
+        self.bvh = BVHTree.FromPolygons(self.co.tolist(), self.tv.tolist())
+        self.tri = self.co[self.tv]
+        fn = np.cross(self.tri[:, 1] - self.tri[:, 0], self.tri[:, 2] - self.tri[:, 0])
+        self.fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-30)
+        # neighbours: triangles sharing an edge, in space and on the texture. Elsewhere is a seam.
+        size = max(float(np.ptp(self.co, axis=0).max()), 1e-9)
+        spot = np.unique(np.round(self.co / size * 1e5).astype(np.int64), axis=0, return_inverse=True)[1].reshape(-1)
+        act = me.uv_layers.active
+        uv = np.round(self.uvs[act.name] * 4096).astype(np.int64) if act else np.zeros((len(me.loops), 2), dtype=np.int64)
+        edges = {}
+        for t in range(n):
+            for k in range(3):
+                i, j = k, (k + 1) % 3
+                p, q = int(spot[self.tv[t, i]]), int(spot[self.tv[t, j]])
+                if p > q:
+                    p, q, i, j = q, p, j, i
+                if p != q:
+                    edges.setdefault((p, q), []).append((t, uv[self.tl[t, i]], uv[self.tl[t, j]], self.tv[t, i], self.tv[t, j]))
+        self.near = [[] for _ in range(n)]
+        seam = []
+        for group in edges.values():
+            for x in range(len(group)):
+                for y in range(x + 1, len(group)):
+                    A, B = group[x], group[y]
+                    if np.abs(A[1] - B[1]).max() <= 2 and np.abs(A[2] - B[2]).max() <= 2:
+                        self.near[A[0]].append(B[0])
+                        self.near[B[0]].append(A[0])
+                    else:
+                        seam.append((A[3], A[4]))
+        self.seam = self.co[np.array(seam)] if seam else np.zeros((0, 2, 3))
+
+    def under(self, p, normal):
+        """Triangle below a new face: the closest one that looks the same way."""
+        import mathutils
+        v = mathutils.Vector(p)
+        loc, _, i, d = self.bvh.find_nearest(v)
+        if i is None:
+            return 0
+        if self.fn[i] @ normal > 0.3:
+            return i
+        hits = [h for h in self.bvh.find_nearest_range(v, d * 2 + 1e-4) if self.fn[h[2]] @ normal > 0.3]
+        return min(hits, key=lambda h: h[3])[2] if hits else i
+
+    def patch(self, t, p, r):
+        """Triangles around t reachable without crossing a seam, within r of p."""
+        seen, todo, out = {t}, [t], []
+        while todo and len(out) < 1500:
+            x = todo.pop()
+            out.append(x)
+            for y in self.near[x]:
+                if y not in seen:
+                    seen.add(y)
+                    if _closest_on_tris(p, *[self.tri[y:y + 1, k] for k in range(3)])[0][0] < r * r:
+                        todo.append(y)
+        return np.array(out)
+
+
+def _quadriflow(me, faces, keep_sharp, seed):
+    """Blender's quad remesher on one closed-up piece -> new mesh, or None if it can't do it."""
+    tmp = bpy.data.objects.new("rmt_remesh", me)
+    bpy.context.scene.collection.objects.link(tmp)
+    vl = bpy.context.view_layer
+    was, picked = vl.objects.active, [o for o in vl.objects if o.select_get()]
+    for o in picked:
+        o.select_set(False)
+    vl.objects.active = tmp
+    tmp.select_set(True)
+    n = len(me.polygons)
+    try:
+        ok = "FINISHED" in bpy.ops.object.quadriflow_remesh(
+            mode="FACES", target_faces=faces, use_preserve_sharp=keep_sharp, use_preserve_boundary=True,
+            use_mesh_symmetry=False, seed=seed)
+    except RuntimeError:
+        ok = False
+    finally:
+        out = tmp.data
+        bpy.data.objects.remove(tmp)
+        for o in picked:
+            o.select_set(True)
+        vl.objects.active = was
+    if ok and len(out.polygons) and (n < 8 or len(out.polygons) > 3):
+        return out
+    bpy.data.meshes.remove(out)
+    return None
+
+
+def _remesh_pieces(bm, faces, keep_sharp, seed):
+    """Remesh each separate piece by its share of the surface. Small detailed ones (eyes, buttons)
+    would vanish at that size, so they stay as they are. Frees bm."""
+    import bmesh
+    left, pieces = set(bm.faces), []
+    while left:
+        todo, part = [left.pop()], []
+        while todo:
+            f = todo.pop()
+            part.append(f)
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g in left:
+                        left.discard(g)
+                        todo.append(g)
+        pieces.append((sum(f.calc_area() for f in part), part))
+    total = sum(a for a, _ in pieces) or 1.0
+    co, polys, kept, done = [], [], 0, 0
+    for area, part in sorted(pieces, key=lambda x: -x[0]):
+        verts = list({v: None for f in part for v in f.verts})
+        at = {v: i for i, v in enumerate(verts)}
+        pc, pf = [tuple(v.co) for v in verts], [tuple(at[v] for v in f.verts) for f in part]
+        share = int(round(faces * area / total))
+        got = None
+        if share >= 24 or (share >= 6 and len(part) <= share * 2):
+            me = bpy.data.meshes.new("rmt_remesh")
+            me.from_pydata(pc, [], pf)
+            got = _quadriflow(me, share, keep_sharp, seed)
+        if got is None:
+            kept += 1
+        else:
+            done += 1
+            pc, pf = [tuple(v.co) for v in got.vertices], [tuple(p.vertices) for p in got.polygons]
+            bpy.data.meshes.remove(got)
+        k = len(co)
+        co += pc
+        polys += [tuple(i + k for i in f) for f in pf]
+    bm.free()
+    if not done:
+        raise RuntimeError("Blender's remesher can't handle this shape - try more faces, or fill its holes first")
+    out = bpy.data.meshes.new("rmt_remesh")
+    out.from_pydata(co, [], polys)
+    out.validate()
+    return out, kept
+
+
+def quad_remesh(obj, faces, keep_sharp=True, seed=0):
+    """New, evenly laid out quads with the old UVs, weights, materials and shading put back on.
+    Returns (new mesh, pieces left as they were). obj gets the new mesh; the caller keeps the old one."""
+    import bmesh
+    old = obj.data
+    src = _OldSurface(old)
+    weights = [{g.group: g.weight for g in v.groups} for v in old.vertices]
+    # remesh a plain, closed copy: imported meshes are cut open along their seams
+    size = max(float(np.ptp(src.co, axis=0).max()), 1e-9)
+    bm = bmesh.new()
+    bm.from_mesh(old)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=size * 1e-5)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=size * 1e-6)
+    twins, seen = [], set()
+    for f in bm.faces:
+        k = frozenset(v.index for v in f.verts)
+        twins.append(f) if k in seen else seen.add(k)
+    if twins:
+        bmesh.ops.delete(bm, geom=twins, context="FACES")
+    bad = [e for e in bm.edges if len(e.link_faces) > 2 or (len(e.link_faces) == 2 and not e.is_contiguous)]
+    if bad:
+        bmesh.ops.split_edges(bm, edges=bad)
+    loose = [v for v in bm.verts if not v.link_faces]
+    if loose:
+        bmesh.ops.delete(bm, geom=loose, context="VERTS")
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    new, kept = _remesh_pieces(bm, faces, keep_sharp, seed)
+    new.name = old.name
+    nv, nf = len(new.vertices), len(new.polygons)
+    co = np.empty(nv * 3)
+    new.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    polys = [list(p.vertices) for p in new.polygons]
+    under = np.zeros(nf, dtype=np.int64)
+    reach = np.zeros(nf)
+    patches = []
+    for f, vs in enumerate(polys):
+        mid = co[vs].mean(0)
+        reach[f] = np.linalg.norm(co[vs] - mid, axis=1).max()
+        under[f] = src.under(mid, np.array(new.polygons[f].normal))
+        patches.append(src.patch(int(under[f]), mid, reach[f] * 2.2))
+    # where the new mesh crosses a seam, slide its edge onto the seam: the texture is cut there
+    if len(src.seam):
+        sides, sets = {}, [set(p.tolist()) for p in patches]
+        for f, vs in enumerate(polys):
+            for k in range(len(vs)):
+                sides.setdefault(tuple(sorted((vs[k], vs[(k + 1) % len(vs)]))), []).append(f)
+        border = {v for e, fs in sides.items() if len(fs) == 2 and int(under[fs[1]]) not in sets[fs[0]] for v in e}
+        around = {}
+        for f, vs in enumerate(polys):
+            for v in vs:
+                around.setdefault(v, []).append(reach[f])
+        links = {}
+        for x, y in sides:
+            links.setdefault(x, set()).add(y)
+            links.setdefault(y, set()).add(x)
+        a, e = src.seam[:, 0], src.seam[:, 1] - src.seam[:, 0]
+        for v in border:
+            t = np.clip(((co[v] - a) * e).sum(1) / np.maximum((e * e).sum(1), 1e-30), 0, 1)
+            q = a + e * t[:, None]
+            d = np.linalg.norm(q - co[v], axis=1)
+            i = int(d.argmin())
+            room = min(around[v])
+            if d[i] < room * 0.9 and min(np.linalg.norm(co[w] - q[i]) for w in links[v]) > room * 0.3:
+                co[v] = q[i]
+        new.vertices.foreach_set("co", co.ravel())
+        new.update()
+    # texture spot, shading and weights of every corner, from its own side of the seam
+    loops = len(new.loops)
+    uvs = {n: np.zeros((loops, 2)) for n in src.uvs}
+    nrm = np.zeros((loops, 3))
+    vw = [None] * nv
+    li = 0
+    for f, vs in enumerate(polys):
+        t = patches[f]
+        T = src.tri[t]
+        for v in vs:
+            d, b = _closest_on_tris(co[v], T[:, 0], T[:, 1], T[:, 2])
+            i = int(d.argmin())
+            tl, w = src.tl[t[i]], b[i]
+            for n, u in src.uvs.items():
+                uvs[n][li] = w @ u[tl]
+            nrm[li] = w @ src.nrm[tl]
+            if vw[v] is None:
+                acc = {}
+                for k, x in zip(src.tv[t[i]], w):
+                    for g, val in weights[int(k)].items():
+                        acc[g] = acc.get(g, 0.0) + val * float(x)
+                vw[v] = acc
+            li += 1
+    for l in list(new.uv_layers):
+        new.uv_layers.remove(l)
+    act, ren = old.uv_layers.active_index, next((i for i, l in enumerate(old.uv_layers) if l.active_render), 0)
+    for n, u in uvs.items():
+        new.uv_layers.new(name=n, do_init=False).data.foreach_set("uv", u.astype(np.float32).ravel())
+    if uvs:
+        new.uv_layers.active_index = act
+        new.uv_layers[ren].active_render = True
+    new.materials.clear()
+    for mt in old.materials:
+        new.materials.append(mt)
+    new.polygons.foreach_set("material_index", src.mat[under].astype(np.int32))
+    new.polygons.foreach_set("use_smooth", np.ones(nf, dtype=bool))
+    for k in old.keys():
+        try:
+            new[k] = old[k]
+        except Exception:
+            pass
+    names, active = [g.name for g in obj.vertex_groups], obj.vertex_groups.active_index
+    obj.data = new                               # the group names live on the mesh: put them back
+    for n in names[len(obj.vertex_groups):]:
+        obj.vertex_groups.new(name=n)
+    if names:
+        obj.vertex_groups.active_index = max(active, 0)
+    for g in range(len(names)):
+        by = {}
+        for v, a in enumerate(vw):
+            x = round((a or {}).get(g, 0.0), 4)
+            if x > 0.001:
+                by.setdefault(x, []).append(v)
+        for x, vs in by.items():
+            obj.vertex_groups[g].add(vs, x, "REPLACE")
+    ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+    new.normals_split_custom_set((nrm / np.maximum(ln, 1e-9)).tolist())
+    new.update()
+    return new, kept
+
+
+class RMT_OT_remesh(bpy.types.Operator):
+    bl_idname = "roblox_mesh_tools.quad_remesh"
+    bl_label = "Remesh to clean quads (keep UVs)"
+    bl_description = ("New, evenly laid out square faces. The UVs, texture, weights and shading are put back on. "
+                      "The old mesh is kept as a hidden copy")
+    bl_options = {"REGISTER", "UNDO"}
+    faces: bpy.props.IntProperty(name="Faces", default=0, min=0, max=100000, options={"SKIP_SAVE"},
+                                 description="About how many square faces (each is 2 triangles in Roblox)")
+    keep_sharp: bpy.props.BoolProperty(name="Keep hard edges", default=True)
+    keep_old: bpy.props.BoolProperty(name="Keep the old mesh (hidden)", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH" and o.mode == "OBJECT"
+
+    def invoke(self, context, event):
+        me = context.active_object.data
+        me.calc_loop_triangles()
+        self.faces = max(len(me.loop_triangles) // 2, 50)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        obj = context.active_object
+        old = obj.data
+        if old.shape_keys:
+            self.report({"ERROR"}, "This mesh has shape keys - they can't be carried over to new faces")
+            return {"CANCELLED"}
+        if not self.faces:
+            old.calc_loop_triangles()
+            self.faces = max(len(old.loop_triangles) // 2, 50)
+        backup = None
+        if self.keep_old:
+            backup = obj.copy()                  # shares the old mesh, with its weights
+            backup.data = old
+            backup.name = obj.name + " (before remesh)"
+            for k in [k for k in backup.keys() if k.startswith("roblox") or k == KEY_PROP]:
+                del backup[k]
+            backup["rmt_backup"] = True          # never sent to Studio with its armature
+        try:
+            new, kept = quad_remesh(obj, self.faces, self.keep_sharp)
+        except RuntimeError as e:
+            if backup is not None:
+                bpy.data.objects.remove(backup)
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if backup is not None:
+            (obj.users_collection[0] if obj.users_collection else context.scene.collection).objects.link(backup)
+            backup.hide_set(True)
+            backup.hide_render = True
+        self.report({"INFO"}, "%d faces (%d triangles in Roblox)%s" % (
+            len(new.polygons), sum(len(p.vertices) - 2 for p in new.polygons),
+            ". %d small piece(s) left as they were" % kept if kept else ""))
+        return {"FINISHED"}
+
+
 class RMT_PT_panel(bpy.types.Panel):
     bl_label = "Send to Studio"
     bl_idname = "RMT_PT_panel"
@@ -3074,6 +3436,8 @@ class RMT_PT_panel(bpy.types.Panel):
         act = context.active_object
         if act is not None and act.type == "ARMATURE":
             self.layout.operator("roblox_mesh_tools.attach", icon="ARMATURE_DATA")
+        if act is not None and act.type == "MESH" and act.mode == "OBJECT":
+            self.layout.operator("roblox_mesh_tools.quad_remesh", icon="MOD_REMESH")
         if act is not None and act.type == "MESH" and act.mode in {"EDIT", "WEIGHT_PAINT"}:
             box = self.layout.box()
             vg = act.vertex_groups.active
@@ -3119,7 +3483,7 @@ class RMT_PT_options(bpy.types.Panel):
         col.prop(props, "joints_through_parts")
 
 
-CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_OT_spread, RMT_PT_panel, RMT_PT_options)
+CLASSES = (RMT_Props, RMT_OT_send, RMT_OT_pose, RMT_OT_unlink, RMT_OT_import, RMT_OT_attach, RMT_OT_spread, RMT_OT_remesh, RMT_PT_panel, RMT_PT_options)
 
 
 def register():
